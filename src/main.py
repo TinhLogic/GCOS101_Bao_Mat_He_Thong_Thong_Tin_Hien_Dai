@@ -479,8 +479,8 @@ NUM_CLASSES = 2
 # False → load best_model.pt từ Drive
 # ============================================================
 
-#TRAIN_MODEL = True
-TRAIN_MODEL = False
+TRAIN_MODEL = True
+#TRAIN_MODEL = False
 
 # ============================================================
 # TRAINING
