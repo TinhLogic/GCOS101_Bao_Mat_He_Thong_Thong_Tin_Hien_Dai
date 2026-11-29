@@ -7,80 +7,42 @@ Original file is located at
     https://colab.research.google.com/drive/1ETptmVa038O_Rxd3e0Kg9ox1IFjT2hlV
 """
 
+
 # ============================================================
 # CELL 0 — FIX COLAB ENVIRONMENT
 # ============================================================
-
+import logging
 import sys
 import subprocess
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-8s | %(name)-18s | run_id=init | %(message)s",
+    datefmt="%Y-%m-%dT%H:%M:%S%z",
+    stream=sys.stdout,
+    force=True
+)
+_env_logger = logging.getLogger("semalbert.env")
 
-print("=" * 80)
-print("🔧 FIX PYTHON ENVIRONMENT")
-print("=" * 80)
-
+_env_logger.info("Environment repair started | action=reinstall_scikit_learn")
 
 # Gỡ scikit-learn hiện tại
-subprocess.run(
-    [
-        sys.executable,
-        "-m",
-        "pip",
-        "uninstall",
-        "-y",
-        "scikit-learn"
-    ],
-    check=False
-)
-
+subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "scikit-learn"], check=False)
 
 # Cài lại sạch phiên bản scikit-learn mới nhất
 subprocess.run(
-    [
-        sys.executable,
-        "-m",
-        "pip",
-        "install",
-        "--no-cache-dir",
-        "--force-reinstall",
-        "scikit-learn"
-    ],
+    [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--force-reinstall", "scikit-learn"],
     check=True
 )
-
-
-print(
-    "\n✅ scikit-learn đã được cài lại."
+_env_logger.info("Package reinstalled | package=scikit-learn")
+_env_logger.warning(
+    "Runtime restart required | action=\"Runtime -> Restart session\" next_step=\"Resume from CELL 1\""
 )
 
-print(
-    "\n⚠️ Bây giờ PHẢI restart runtime."
-)
-
-print(
-    "Colab:"
-)
-
-print(
-    "Runtime → Restart session"
-)
-
-print(
-    "\nSau khi restart:"
-)
-
-print(
-    "CELL 0 không cần chạy lại."
-)
-
-print(
-    "Chạy lại từ CELL 1."
-)
 
 # ============================================================
 # CELL 1 — BOOT / GOOGLE DRIVE
 # ============================================================
-
 import sys
 import subprocess
 
@@ -104,331 +66,243 @@ subprocess.run(
     check=True
 )
 
-
 # ============================================================
 # IMPORTS
 # ============================================================
-
 import os
 import gc
 import json
+import logging
 import random
 import hashlib
 import base64
-
 from datetime import datetime
-
 import numpy as np
 import pandas as pd
 import torch
-
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
 from google.colab import drive
 
+# ============================================================
+# ENTERPRISE LOGGING FRAMEWORK
+# ============================================================
+_LOG_CONTEXT = {"service": "semalbert", "run_id": "init"}
+
+
+def _sanitize_log_value(value):
+    """Sanitize structured log field values to prevent log injection (CWE-117)."""
+    text = str(value).replace("\r", "\\r").replace("\n", "\\n")
+    if text == "" or any(ch.isspace() or ch in '="|' for ch in text):
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return text
+
+
+def _format_log_fields(fields):
+    if not fields:
+        return ""
+    return " ".join(f"{k}={_sanitize_log_value(v)}" for k, v in fields.items())
+
+
+class _RunContextFilter(logging.Filter):
+    def filter(self, record):
+        record.service = _LOG_CONTEXT["service"]
+        record.run_id = _LOG_CONTEXT["run_id"]
+        if not hasattr(record, "fields"):
+            record.fields = {}
+        return True
+
+
+class EnterpriseConsoleFormatter(logging.Formatter):
+    def formatTime(self, record, datefmt=None):
+        return datetime.fromtimestamp(record.created).astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    def format(self, record):
+        ts = self.formatTime(record)
+        msg = record.getMessage().replace("\r", "\\r").replace("\n", "\\n")
+        base = f"{ts} | {record.levelname:<8} | {record.name:<18} | run_id={record.run_id} | {msg}"
+        kv = _format_log_fields(getattr(record, "fields", None))
+        line = f"{base} | {kv}" if kv else base
+        if record.exc_info:
+            line = f"{line}\n{self.formatException(record.exc_info)}"
+        return line
+
+
+class EnterpriseJsonFormatter(logging.Formatter):
+    def formatTime(self, record, datefmt=None):
+        return datetime.fromtimestamp(record.created).astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    def format(self, record):
+        payload = {
+            "timestamp": self.formatTime(record),
+            "level": record.levelname,
+            "service": getattr(record, "service", "semalbert"),
+            "component": record.name,
+            "run_id": getattr(record, "run_id", "init"),
+            "message": record.getMessage(),
+            "fields": getattr(record, "fields", {})
+        }
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
+        return json.dumps(payload, ensure_ascii=False, default=str)
+
+
+def configure_enterprise_logging(run_id="init", level=logging.INFO):
+    _LOG_CONTEXT["run_id"] = run_id
+    root = logging.getLogger("semalbert")
+    root.setLevel(level)
+    root.propagate = False
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+        try:
+            handler.close()
+        except Exception:
+            pass
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(level)
+    console_handler.setFormatter(EnterpriseConsoleFormatter())
+    console_handler.addFilter(_RunContextFilter())
+    root.addHandler(console_handler)
+    return root
+
+
+def attach_run_log_file(log_dir, run_id):
+    _LOG_CONTEXT["run_id"] = run_id
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, f"semalbert_{run_id}.jsonl")
+    root = logging.getLogger("semalbert")
+    for handler in list(root.handlers):
+        if isinstance(handler, logging.FileHandler):
+            root.removeHandler(handler)
+            handler.close()
+    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler.setLevel(root.level)
+    file_handler.setFormatter(EnterpriseJsonFormatter())
+    file_handler.addFilter(_RunContextFilter())
+    root.addHandler(file_handler)
+    return log_path
+
+
+def _emit_log(stage, level, message, exc_info=False, **fields):
+    logger = logging.getLogger(f"semalbert.{stage}")
+    logger.log(level, message, exc_info=exc_info, extra={"fields": fields})
+
+
+def log_info(stage, message, **fields):
+    _emit_log(stage, logging.INFO, message, **fields)
+
+
+def log_warn(stage, message, **fields):
+    _emit_log(stage, logging.WARNING, message, **fields)
+
+
+def log_error(stage, message, exc_info=False, **fields):
+    _emit_log(stage, logging.ERROR, message, exc_info=exc_info, **fields)
+
+
+configure_enterprise_logging()
 
 # ============================================================
 # MOUNT GOOGLE DRIVE
 # ============================================================
-
-drive.mount(
-    "/content/drive"
-)
-
+drive.mount("/content/drive")
 
 # ============================================================
 # PROJECT PATH
 # ============================================================
-
-PROJECT_DIR = (
-
-    "/content/drive/MyDrive/"
-    "SeMalBERT_EMBER2024"
-
-)
-
-
-PROCESSED_DIR = os.path.join(
-
-    PROJECT_DIR,
-
-    "processed"
-
-)
-
-
-MODEL_DIR = os.path.join(
-
-    PROJECT_DIR,
-
-    "models"
-
-)
-
-
-RESULT_DIR = os.path.join(
-
-    PROJECT_DIR,
-
-    "results"
-
-)
-
-
-HISTORY_DIR = os.path.join(
-
-    PROJECT_DIR,
-
-    "history"
-
-)
-
-
-AES_DIR = os.path.join(
-
-    PROJECT_DIR,
-
-    "aes"
-
-)
-
-
-HF_CACHE_DIR = os.path.join(
-
-    PROJECT_DIR,
-
-    "hf_cache"
-
-)
-
-
-RAW_DIR = (
-
-    "/content/ember2024_raw"
-
-)
-
+PROJECT_DIR = "/content/drive/MyDrive/SeMalBERT_EMBER2024"
+PROCESSED_DIR = os.path.join(PROJECT_DIR, "processed")
+MODEL_DIR = os.path.join(PROJECT_DIR, "models")
+RESULT_DIR = os.path.join(PROJECT_DIR, "results")
+HISTORY_DIR = os.path.join(PROJECT_DIR, "history")
+AES_DIR = os.path.join(PROJECT_DIR, "aes")
+HF_CACHE_DIR = os.path.join(PROJECT_DIR, "hf_cache")
+LOGS_DIR = os.path.join(PROJECT_DIR, "logs")
+RAW_DIR = "/content/ember2024_raw"
 
 # ============================================================
 # CREATE DIRECTORIES
 # ============================================================
-
 for path in [
-
     PROJECT_DIR,
-
     PROCESSED_DIR,
-
     MODEL_DIR,
-
     RESULT_DIR,
-
     HISTORY_DIR,
-
     AES_DIR,
-
     HF_CACHE_DIR,
-
+    LOGS_DIR,
     RAW_DIR
-
 ]:
-
-    os.makedirs(
-
-        path,
-
-        exist_ok=True
-
-    )
-
+    os.makedirs(path, exist_ok=True)
 
 # ============================================================
 # DATA PATH
 # ============================================================
-
-TRAIN_PATH = os.path.join(
-
-    PROCESSED_DIR,
-
-    "train.csv"
-
-)
-
-
-VAL_PATH = os.path.join(
-
-    PROCESSED_DIR,
-
-    "validation.csv"
-
-)
-
-
-TEST_PATH = os.path.join(
-
-    PROCESSED_DIR,
-
-    "test.csv"
-
-)
-
-
-PREPROCESS_INFO_PATH = os.path.join(
-
-    PROCESSED_DIR,
-
-    "preprocess_info.json"
-
-)
-
+TRAIN_PATH = os.path.join(PROCESSED_DIR, "train.csv")
+VAL_PATH = os.path.join(PROCESSED_DIR, "validation.csv")
+TEST_PATH = os.path.join(PROCESSED_DIR, "test.csv")
+PREPROCESS_INFO_PATH = os.path.join(PROCESSED_DIR, "preprocess_info.json")
 
 # ============================================================
 # MODEL PATH
 # ============================================================
-
-BEST_MODEL_PATH = os.path.join(
-
-    MODEL_DIR,
-
-    "best_model.pt"
-
-)
-
+BEST_MODEL_PATH = os.path.join(MODEL_DIR, "best_model.pt")
 
 # ============================================================
 # RESULTS PATH
 # ============================================================
-
-RUNS_PATH = os.path.join(
-
-    RESULT_DIR,
-
-    "runs.csv"
-
-)
-
+RUNS_PATH = os.path.join(RESULT_DIR, "runs.csv")
 
 # ============================================================
 # DEVICE
 # ============================================================
-
-DEVICE = torch.device(
-
-    "cuda"
-
-    if torch.cuda.is_available()
-
-    else "cpu"
-
-)
-
-
-USE_AMP = (
-
-    DEVICE.type == "cuda"
-
-)
-
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+USE_AMP = DEVICE.type == "cuda"
 
 # ============================================================
 # BOOT INFORMATION
 # ============================================================
-
-print("=" * 80)
-
-print(
-    "✅ CELL 1 — BOOT READY"
+log_info(
+    "boot",
+    "Boot sequence ready",
+    device=DEVICE,
+    use_amp=USE_AMP,
+    project_dir=PROJECT_DIR,
+    processed_dir=PROCESSED_DIR,
+    model_dir=MODEL_DIR,
+    result_dir=RESULT_DIR,
+    hf_cache_dir=HF_CACHE_DIR,
+    logs_dir=LOGS_DIR
 )
 
-print("=" * 80)
-
-print(
-    "Device:",
-    DEVICE
-)
-
-print(
-    "Project:",
-    PROJECT_DIR
-)
-
-print(
-    "Processed:",
-    PROCESSED_DIR
-)
-
-print(
-    "Models:",
-    MODEL_DIR
-)
-
-print(
-    "Results:",
-    RESULT_DIR
-)
-
-print(
-    "HF Cache:",
-    HF_CACHE_DIR
-)
-
-print("=" * 80)
 
 # ============================================================
 # CELL 2 — CONFIG / CONTROL
 # ============================================================
-
 from datetime import datetime
 
-
 # ============================================================
-# RUN ID
+# RUN ID & LOG FILE
 # ============================================================
-
-RUN_ID = datetime.now().strftime(
-
-    "%Y%m%d_%H%M%S"
-
-)
-
+RUN_ID = datetime.now().strftime("%Y%m%d_%H%M%S")
+RUN_LOG_PATH = attach_run_log_file(LOGS_DIR, RUN_ID)
 
 # ============================================================
 # DATASET
 # ============================================================
-
 DATASET_NAME = "EMBER2024"
-
 DATASET_FILE_TYPE = "Win32"
-
-EMBER_HF_REPO = (
-
-    "joyce8/EMBER2024"
-
-)
-
-TRAIN_ZIP_NAME = (
-
-    "Win32_train.zip"
-
-)
-
-TEST_ZIP_NAME = (
-
-    "Win32_test.zip"
-
-)
-
+EMBER_HF_REPO = "joyce8/EMBER2024"
+TRAIN_ZIP_NAME = "Win32_train.zip"
+TEST_ZIP_NAME = "Win32_test.zip"
 
 # ============================================================
 # DATA CONTROL
 # ============================================================
-
 TRAIN_EACH_CLASS = 2000
-
 TEST_EACH_CLASS = 1000
-
 RAW_MULTIPLIER = 2
-
 
 # ============================================================
 # REBUILD DATA
@@ -441,36 +315,18 @@ RAW_MULTIPLIER = 2
 #
 # Chỉ dùng True khi muốn tạo dataset mới.
 # ============================================================
-
 REBUILD_DATA = False
-
 
 # ============================================================
 # MODEL
 # ============================================================
-
 MODEL_NAME = "bert-base-uncased"
-
 MAX_LENGTH = 256
-
 CNN_CHANNELS = 128
-
-CNN_KERNELS = [
-
-    2,
-
-    3,
-
-    4
-
-]
-
+CNN_KERNELS = [2, 3, 4]
 LSTM_HIDDEN = 64
-
 DROPOUT = 0.5
-
 NUM_CLASSES = 2
-
 
 # ============================================================
 # TRAIN CONTROL
@@ -478,30 +334,20 @@ NUM_CLASSES = 2
 # True  → train model mới
 # False → load best_model.pt từ Drive
 # ============================================================
-
 #TRAIN_MODEL = True
 TRAIN_MODEL = False
 
 # ============================================================
 # TRAINING
 # ============================================================
-
 BATCH_SIZE = 2
-
 GRAD_ACCUM_STEPS = 4
-
 EPOCHS = 15
-
 LEARNING_RATE = 1e-5
-
 PATIENCE = 4
-
 NUM_WORKERS = 2
-
 GRAD_CLIP = 1.0
-
 USE_GRADIENT_CHECKPOINTING = True
-
 
 # ============================================================
 # MALWARE PRIORITY
@@ -511,9 +357,7 @@ USE_GRADIENT_CHECKPOINTING = True
 #
 # Bắt đầu = 2.0
 # ============================================================
-
 MALWARE_CLASS_WEIGHT = 2.0
-
 
 # ============================================================
 # THRESHOLD
@@ -524,3831 +368,889 @@ MALWARE_CLASS_WEIGHT = 2.0
 #
 # rồi chọn Recall cao nhất.
 # ============================================================
-
 TARGET_PRECISION = 0.70
-
 THRESHOLD_START = 0.01
-
 THRESHOLD_END = 0.99
-
 THRESHOLD_STEP = 0.01
-
 
 # ============================================================
 # RAW ZIP CONTROL
 # ============================================================
-
 DELETE_RAW_ZIP_AFTER_PROCESS = True
-
 
 # ============================================================
 # RANDOM SEED
 # ============================================================
-
 SEED = 42
-
-
-random.seed(
-
-    SEED
-
-)
-
-
-np.random.seed(
-
-    SEED
-
-)
-
-
-torch.manual_seed(
-
-    SEED
-
-)
-
-
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
 if torch.cuda.is_available():
-
-    torch.cuda.manual_seed_all(
-
-        SEED
-
-    )
-
+    torch.cuda.manual_seed_all(SEED)
 
 # ============================================================
 # CONFIG SUMMARY
 # ============================================================
-
-print("=" * 80)
-
-print(
-    "⚙️ CELL 2 — CONFIG"
+log_info(
+    "config",
+    "Pipeline configuration loaded",
+    dataset=DATASET_NAME,
+    file_type=DATASET_FILE_TYPE,
+    rebuild_data=REBUILD_DATA,
+    train_model=TRAIN_MODEL,
+    train_each_class=TRAIN_EACH_CLASS,
+    test_each_class=TEST_EACH_CLASS,
+    log_file=RUN_LOG_PATH
+)
+log_info(
+    "config",
+    "Model and training hyperparameters",
+    model=MODEL_NAME,
+    max_length=MAX_LENGTH,
+    batch_size=BATCH_SIZE,
+    grad_accum=GRAD_ACCUM_STEPS,
+    epochs=EPOCHS,
+    lr=LEARNING_RATE,
+    patience=PATIENCE,
+    malware_weight=MALWARE_CLASS_WEIGHT,
+    target_precision=TARGET_PRECISION,
+    seed=SEED
 )
 
-print("=" * 80)
-
-print(
-    "Run ID:",
-    RUN_ID
-)
-
-print(
-    "Dataset:",
-    DATASET_NAME
-)
-
-print(
-    "Rebuild Data:",
-    REBUILD_DATA
-)
-
-print(
-    "Train Model:",
-    TRAIN_MODEL
-)
-
-print(
-    "Train/class:",
-    TRAIN_EACH_CLASS
-)
-
-print(
-    "Test/class:",
-    TEST_EACH_CLASS
-)
-
-print(
-    "Max Length:",
-    MAX_LENGTH
-)
-
-print(
-    "Batch:",
-    BATCH_SIZE
-)
-
-print(
-    "Grad Accum:",
-    GRAD_ACCUM_STEPS
-)
-
-print(
-    "Epochs:",
-    EPOCHS
-)
-
-print(
-    "Learning Rate:",
-    LEARNING_RATE
-)
-
-print(
-    "Patience:",
-    PATIENCE
-)
-
-print(
-    "Malware Weight:",
-    MALWARE_CLASS_WEIGHT
-)
-
-print(
-    "Target Precision:",
-    TARGET_PRECISION
-)
-
-print("=" * 80)
 
 # ============================================================
 # CELL 3 — DATA + INSPECTION
 # ============================================================
-
 import os
 import gc
 import json
 import zipfile
 import random
-
 import pandas as pd
 import numpy as np
-
 from huggingface_hub import hf_hub_download
-
 from sklearn.model_selection import train_test_split
-
 
 # ============================================================
 # HELPER — INSPECT DATAFRAME
 # ============================================================
-
-def inspect_dataframe(
-
-    df,
-
-    name,
-
-    show_rows=3
-
-):
-
-
-    print("\n" + "=" * 80)
-
-    print(
-
-        f"🔎 {name.upper()} — DATA INSPECTION"
-
+def inspect_dataframe(df, name, show_rows=3):
+    memory_mb = df.memory_usage(deep=True).sum() / 1024 / 1024
+    missing_counts = {col: int(cnt) for col, cnt in df.isnull().sum().items() if cnt > 0}
+    dtypes_summary = {col: str(dtype) for col, dtype in df.dtypes.items()}
+    log_info(
+        "data",
+        "DataFrame inspection completed",
+        split=name.upper(),
+        rows=len(df),
+        columns=len(df.columns),
+        memory_mb=round(memory_mb, 2),
+        duplicates=int(df.duplicated().sum()),
+        missing_columns=len(missing_counts),
+        schema=json.dumps(dtypes_summary, ensure_ascii=False)
     )
-
-    print("=" * 80)
-
-
-    print(
-
-        "Rows:",
-
-        len(df)
-
-    )
-
-
-    print(
-
-        "Columns:",
-
-        len(df.columns)
-
-    )
-
-
-    print(
-
-        "\nColumn names:"
-
-    )
-
-
-    for idx, col in enumerate(
-
-        df.columns,
-
-        start=1
-
-    ):
-
-
-        print(
-
-            f"  {idx}. {col}"
-
-        )
-
-
-    print(
-
-        "\nData types:"
-
-    )
-
-
-    print(
-
-        df.dtypes
-
-    )
-
-
-    memory_mb = (
-
-        df.memory_usage(
-
-            deep=True
-
-        ).sum()
-
-        /
-
-        1024
-
-        /
-
-        1024
-
-    )
-
-
-    print(
-
-        f"\nMemory: {memory_mb:.2f} MB"
-
-    )
-
-
-    print(
-
-        "\nMissing values:"
-
-    )
-
-
-    print(
-
-        df.isnull().sum()
-
-    )
-
-
-    print(
-
-        "\nDuplicate rows:",
-
-        int(
-
-            df.duplicated().sum()
-
-        )
-
-    )
-
-
-    print(
-
-        f"\nFirst {show_rows} rows:"
-
-    )
-
-
-    display(
-
-        df.head(
-
-            show_rows
-
-        )
-
-    )
-
+    if missing_counts:
+        log_warn("data", "Missing values detected", split=name.upper(), **missing_counts)
+    display(df.head(show_rows))
 
 # ============================================================
 # HELPER — LABEL INSPECTION
 # ============================================================
-
-def inspect_labels(
-
-    df,
-
-    name
-
-):
-
-
-    print("\n" + "-" * 80)
-
-    print(
-
-        f"🏷️ {name} — LABEL DISTRIBUTION"
-
-    )
-
-    print("-" * 80)
-
-
+def inspect_labels(df, name):
     if "malware" not in df.columns:
-
-
-        print(
-
-            "⚠️ Không có cột malware."
-
-        )
-
+        log_warn("data", "Missing label column", split=name.upper(), expected_column="malware")
         return
 
-
-    counts = (
-
-        df["malware"]
-
-        .value_counts()
-
-        .sort_index()
-
+    counts = df["malware"].value_counts().sort_index()
+    percentages = df["malware"].value_counts(normalize=True).sort_index() * 100
+    benign_cnt = int(counts.get(0, 0))
+    malware_cnt = int(counts.get(1, 0))
+    log_info(
+        "data",
+        "Label distribution summary",
+        split=name.upper(),
+        benign=benign_cnt,
+        benign_pct=round(float(percentages.get(0, 0.0)), 2),
+        malware=malware_cnt,
+        malware_pct=round(float(percentages.get(1, 0.0)), 2)
     )
-
-
-    percentages = (
-
-        df["malware"]
-
-        .value_counts(
-
-            normalize=True
-
-        )
-
-        .sort_index()
-
-        *
-
-        100
-
-    )
-
-
-    table = pd.DataFrame({
-
-        "Count":
-
-            counts,
-
-        "Percentage":
-
-            percentages.round(
-
-                2
-
-            )
-
-    })
-
-
-    table.index = [
-
-        (
-
-            "Benign (0)"
-
-            if x == 0
-
-            else
-
-            "Malware (1)"
-
-            if x == 1
-
-            else
-
-            str(x)
-
-        )
-
-        for x in table.index
-
-    ]
-
-
-    print(table)
-
 
 # ============================================================
 # HELPER — API SEQUENCE INSPECTION
 # ============================================================
-
-def inspect_api_sequences(
-
-    df,
-
-    name
-
-):
-
-
-    print("\n" + "-" * 80)
-
-    print(
-
-        f"🧬 {name} — API SEQUENCE INSPECTION"
-
-    )
-
-    print("-" * 80)
-
-
+def inspect_api_sequences(df, name):
     if "api_sequence" not in df.columns:
-
-
-        print(
-
-            "⚠️ Không có cột api_sequence."
-
-        )
-
+        log_warn("data", "Missing feature column", split=name.upper(), expected_column="api_sequence")
         return
 
-
-    api_lengths = (
-
-        df["api_sequence"]
-
-        .astype(str)
-
-        .str.split()
-
-        .str.len()
-
+    api_lengths = df["api_sequence"].astype(str).str.split().str.len()
+    unique_api = df["api_sequence"].astype(str).str.split().explode().nunique()
+    log_info(
+        "data",
+        "API sequence statistics",
+        split=name.upper(),
+        min_len=int(api_lengths.min()),
+        max_len=int(api_lengths.max()),
+        mean_len=round(float(api_lengths.mean()), 2),
+        median_len=round(float(api_lengths.median()), 2),
+        p95_len=round(float(api_lengths.quantile(0.95)), 2),
+        unique_apis=int(unique_api)
     )
-
-
-    print(
-
-        "Min API length:",
-
-        int(
-
-            api_lengths.min()
-
-        )
-
-    )
-
-
-    print(
-
-        "Max API length:",
-
-        int(
-
-            api_lengths.max()
-
-        )
-
-    )
-
-
-    print(
-
-        "Average API length:",
-
-        round(
-
-            api_lengths.mean(),
-
-            2
-
-        )
-
-    )
-
-
-    print(
-
-        "Median API length:",
-
-        round(
-
-            api_lengths.median(),
-
-            2
-
-        )
-
-    )
-
-
-    print(
-
-        "95th percentile:",
-
-        round(
-
-            api_lengths.quantile(
-
-                0.95
-
-            ),
-
-            2
-
-        )
-
-    )
-
-
-    unique_api = (
-
-        df["api_sequence"]
-
-        .astype(str)
-
-        .str.split()
-
-        .explode()
-
-        .nunique()
-
-    )
-
-
-    print(
-
-        "Approx. unique API functions:",
-
-        int(unique_api)
-
-    )
-
-
-    print(
-
-        "\nExample API sequence:"
-
-    )
-
-
-    print(
-
-        df.iloc[0]["api_sequence"][:1500]
-
-    )
-
 
 # ============================================================
 # HELPER — EXPLAIN MODEL INPUT
 # ============================================================
-
-def explain_model_input(
-
-    df
-
-):
-
-
-    print("\n" + "=" * 80)
-
-    print(
-
-        "🧠 MODEL INPUT"
-
+def explain_model_input(df):
+    excluded = [col for col in ("sha256", "week_id") if col in df.columns]
+    log_info(
+        "data",
+        "Model input contract verified",
+        columns=",".join(df.columns),
+        feature="api_sequence",
+        label="malware (0=Benign, 1=Malware)",
+        excluded_metadata=",".join(excluded) if excluded else "none",
+        pipeline="api_sequence -> BERT tokenizer -> BERT -> CNN -> LSTM -> ExternalAttention -> Classifier"
     )
-
-    print("=" * 80)
-
-
-    print(
-
-        "Processed columns:"
-
-    )
-
-
-    for col in df.columns:
-
-
-        print(
-
-            f"  - {col}"
-
-        )
-
-
-    print("\nModel sử dụng:")
-
-
-    print(
-
-        "  api_sequence"
-
-    )
-
-
-    print(
-
-        "      ↓"
-
-    )
-
-
-    print(
-
-        "  BERT tokenizer"
-
-    )
-
-
-    print(
-
-        "      ↓"
-
-    )
-
-
-    print(
-
-        "  BERT"
-
-    )
-
-
-    print(
-
-        "      ↓"
-
-    )
-
-
-    print(
-
-        "  CNN"
-
-    )
-
-
-    print(
-
-        "      ↓"
-
-    )
-
-
-    print(
-
-        "  LSTM"
-
-    )
-
-
-    print(
-
-        "      ↓"
-
-    )
-
-
-    print(
-
-        "  External Attention"
-
-    )
-
-
-    print(
-
-        "      ↓"
-
-    )
-
-
-    print(
-
-        "  Classifier"
-
-    )
-
-
-    print("\nLabel:")
-
-
-    print(
-
-        "  malware = 0 → Benign"
-
-    )
-
-
-    print(
-
-        "  malware = 1 → Malware"
-
-    )
-
-
-    print("\nKhông đưa trực tiếp vào model:")
-
-
-    if "sha256" in df.columns:
-
-
-        print(
-
-            "  sha256 → identifier"
-
-        )
-
-
-    if "week_id" in df.columns:
-
-
-        print(
-
-            "  week_id → metadata"
-
-        )
-
-
-    print("=" * 80)
-
 
 # ============================================================
 # CHECK DATA ON DRIVE
 # ============================================================
-
-DATA_EXISTS = (
-
-    os.path.exists(TRAIN_PATH)
-
-    and
-
-    os.path.exists(VAL_PATH)
-
-    and
-
-    os.path.exists(TEST_PATH)
-
-)
-
+DATA_EXISTS = os.path.exists(TRAIN_PATH) and os.path.exists(VAL_PATH) and os.path.exists(TEST_PATH)
 
 # ============================================================
 # LOAD EXISTING DATA
 # ============================================================
-
-if (
-
-    DATA_EXISTS
-
-    and
-
-    not REBUILD_DATA
-
-):
-
-
-    print("=" * 80)
-
-    print(
-
-        "✅ LOAD PROCESSED DATA FROM GOOGLE DRIVE"
-
+if DATA_EXISTS and not REBUILD_DATA:
+    train_df = pd.read_csv(TRAIN_PATH)
+    val_df = pd.read_csv(VAL_PATH)
+    test_df = pd.read_csv(TEST_PATH)
+    log_info(
+        "data",
+        "Loaded processed dataset from Google Drive",
+        train_rows=len(train_df),
+        val_rows=len(val_df),
+        test_rows=len(test_df)
     )
-
-    print("=" * 80)
-
-
-    train_df = pd.read_csv(
-
-        TRAIN_PATH
-
-    )
-
-
-    val_df = pd.read_csv(
-
-        VAL_PATH
-
-    )
-
-
-    test_df = pd.read_csv(
-
-        TEST_PATH
-
-    )
-
-
-    print(
-
-        "Train:",
-
-        len(train_df)
-
-    )
-
-
-    print(
-
-        "Validation:",
-
-        len(val_df)
-
-    )
-
-
-    print(
-
-        "Test:",
-
-        len(test_df)
-
-    )
-
 
     # ========================================================
     # PREPROCESS INFO
     # ========================================================
+    if os.path.exists(PREPROCESS_INFO_PATH):
+        with open(PREPROCESS_INFO_PATH, "r", encoding="utf-8") as f:
+            saved_info = json.load(f)
 
-    if os.path.exists(
-
-        PREPROCESS_INFO_PATH
-
-    ):
-
-
-        with open(
-
-            PREPROCESS_INFO_PATH,
-
-            "r",
-
-            encoding="utf-8"
-
-        ) as f:
-
-
-            saved_info = json.load(
-
-                f
-
-            )
-
-
-        print("\n📋 PREPROCESS INFORMATION")
-
-        print("-" * 80)
-
-
-        for key, value in saved_info.items():
-
-
-            print(
-
-                f"{key}: {value}"
-
-            )
-
+        log_info(
+            "data",
+            "Loaded preprocess metadata",
+            dataset=saved_info.get("dataset"),
+            file_type=saved_info.get("file_type"),
+            api_source=saved_info.get("api_source"),
+            created_at=saved_info.get("created_at")
+        )
 
     DATA_READY = True
-
-
 else:
-
-
     DATA_READY = False
-
 
 # ============================================================
 # BUILD NEW DATA ONLY WHEN NEEDED
 # ============================================================
-
 if not DATA_READY:
-
-
-    print("=" * 80)
-
-    print(
-
-        "📥 EMBER2024 — DOWNLOAD + PREPROCESS"
-
+    log_info(
+        "data",
+        "Starting dataset download and preprocessing",
+        dataset=DATASET_NAME,
+        repo=EMBER_HF_REPO
     )
-
-    print("=" * 80)
-
-
-    RAW_TRAIN_EACH_CLASS = (
-
-        TRAIN_EACH_CLASS
-
-        *
-
-        RAW_MULTIPLIER
-
-    )
-
-
-    RAW_TEST_EACH_CLASS = (
-
-        TEST_EACH_CLASS
-
-        *
-
-        RAW_MULTIPLIER
-
-    )
-
-
-    TRAIN_ZIP_PATH = os.path.join(
-
-        RAW_DIR,
-
-        TRAIN_ZIP_NAME
-
-    )
-
-
-    TEST_ZIP_PATH = os.path.join(
-
-        RAW_DIR,
-
-        TEST_ZIP_NAME
-
-    )
-
+    RAW_TRAIN_EACH_CLASS = TRAIN_EACH_CLASS * RAW_MULTIPLIER
+    RAW_TEST_EACH_CLASS = TEST_EACH_CLASS * RAW_MULTIPLIER
+    TRAIN_ZIP_PATH = os.path.join(RAW_DIR, TRAIN_ZIP_NAME)
+    TEST_ZIP_PATH = os.path.join(RAW_DIR, TEST_ZIP_NAME)
 
     # ========================================================
     # DOWNLOAD
     # ========================================================
-
-    def download_file(
-
-        filename,
-
-        local_path
-
-    ):
-
-
-        if os.path.exists(
-
-            local_path
-
-        ):
-
-
-            print(
-
-                "✅ Local file exists:",
-
-                filename
-
-            )
-
-
+    def download_file(filename, local_path):
+        if os.path.exists(local_path):
+            log_info("data", "Using cached raw archive", filename=filename, path=local_path)
             return local_path
 
-
-        print(
-
-            "📥 Download:",
-
-            filename
-
-        )
-
-
+        log_info("data", "Downloading raw archive", filename=filename, repo=EMBER_HF_REPO)
         path = hf_hub_download(
-
             repo_id=EMBER_HF_REPO,
-
             filename=filename,
-
             repo_type="dataset",
-
             local_dir=RAW_DIR
-
         )
-
-
-        print(
-
-            "✅ Download complete:",
-
-            path
-
-        )
-
-
+        log_info("data", "Download completed", filename=filename, path=path)
         return path
 
-
-    TRAIN_ZIP_PATH = download_file(
-
-        TRAIN_ZIP_NAME,
-
-        TRAIN_ZIP_PATH
-
-    )
-
-
-    TEST_ZIP_PATH = download_file(
-
-        TEST_ZIP_NAME,
-
-        TEST_ZIP_PATH
-
-    )
-
+    TRAIN_ZIP_PATH = download_file(TRAIN_ZIP_NAME, TRAIN_ZIP_PATH)
+    TEST_ZIP_PATH = download_file(TEST_ZIP_NAME, TEST_ZIP_PATH)
 
     # ========================================================
     # RAW JSON STRUCTURE
     # ========================================================
-
-    print("\n" + "=" * 80)
-
-    print(
-
-        "🔎 RAW EMBER JSON STRUCTURE"
-
-    )
-
-    print("=" * 80)
-
-
     raw_example = None
-
     raw_example_source = None
-
-
-    for zip_path in [
-
-        TRAIN_ZIP_PATH,
-
-        TEST_ZIP_PATH
-
-    ]:
-
-
-        with zipfile.ZipFile(
-
-            zip_path,
-
-            "r"
-
-        ) as z:
-
-
+    for zip_path in [TRAIN_ZIP_PATH, TEST_ZIP_PATH]:
+        with zipfile.ZipFile(zip_path, "r") as z:
             members = [
-
-                x.filename
-
-                for x in z.infolist()
-
-                if (
-
+                x.filename for x in z.infolist() if (
                     not x.is_dir()
-
-                    and
-
-                    x.filename.lower().endswith(
-
-                        ".jsonl"
-
-                    )
-
+                    and x.filename.lower().endswith(".jsonl")
                 )
-
             ]
-
-
             if members:
-
-
                 try:
-
-
-                    with z.open(
-
-                        members[0],
-
-                        "r"
-
-                    ) as f:
-
-
+                    with z.open(members[0], "r") as f:
                         for raw_line in f:
-
-
                             try:
-
-
-                                raw_example = json.loads(
-
-                                    raw_line.decode(
-
-                                        "utf-8"
-
-                                    )
-
-                                )
-
-
-                                raw_example_source = (
-
-                                    members[0]
-
-                                )
-
-
+                                raw_example = json.loads(raw_line.decode("utf-8"))
+                                raw_example_source = members[0]
                                 break
-
-
                             except Exception:
-
                                 continue
-
-
                 except Exception:
-
                     pass
 
-
         if raw_example is not None:
-
             break
 
-
     if raw_example is not None:
-
-
-        print(
-
-            "Example source:",
-
-            raw_example_source
-
+        raw_schema = {key: type(value).__name__ for key, value in raw_example.items()}
+        raw_schema_path = os.path.join(PROCESSED_DIR, "raw_schema.json")
+        with open(raw_schema_path, "w", encoding="utf-8") as f:
+            json.dump(raw_schema, f, indent=2, ensure_ascii=False)
+        log_info(
+            "data",
+            "Raw EMBER JSON schema captured",
+            source=raw_example_source,
+            field_count=len(raw_schema),
+            schema_path=raw_schema_path
         )
-
-
-        print(
-
-            "\nRaw fields:"
-
-        )
-
-
-        for key, value in raw_example.items():
-
-
-            print(
-
-                f"  - {key}: "
-
-                f"{type(value).__name__}"
-
-            )
-
-
-        print("\nKey fields:")
-
-
-        print(
-
-            "  sha256  → sample identifier"
-
-        )
-
-
-        print(
-
-            "  label   → 0 benign / 1 malware"
-
-        )
-
-
-        print(
-
-            "  imports → API functions used"
-
-        )
-
-
-        print(
-
-            "  week_id → metadata when available"
-
-        )
-
-
-        raw_schema = {
-
-            key:
-
-                type(value).__name__
-
-            for key, value in raw_example.items()
-
-        }
-
-
-        raw_schema_path = os.path.join(
-
-            PROCESSED_DIR,
-
-            "raw_schema.json"
-
-        )
-
-
-        with open(
-
-            raw_schema_path,
-
-            "w",
-
-            encoding="utf-8"
-
-        ) as f:
-
-
-            json.dump(
-
-                raw_schema,
-
-                f,
-
-                indent=2,
-
-                ensure_ascii=False
-
-            )
-
 
     # ========================================================
     # GET JSONL MEMBERS
     # ========================================================
-
-    def get_jsonl_members(
-
-        zip_path
-
-    ):
-
-
-        with zipfile.ZipFile(
-
-            zip_path,
-
-            "r"
-
-        ) as z:
-
-
+    def get_jsonl_members(zip_path):
+        with zipfile.ZipFile(zip_path, "r") as z:
             return [
-
-                x.filename
-
-                for x in z.infolist()
-
-                if (
-
+                x.filename for x in z.infolist() if (
                     not x.is_dir()
-
-                    and
-
-                    x.filename.lower().endswith(
-
-                        ".jsonl"
-
-                    )
-
+                    and x.filename.lower().endswith(".jsonl")
                 )
-
             ]
 
-
-    train_members = get_jsonl_members(
-
-        TRAIN_ZIP_PATH
-
+    train_members = get_jsonl_members(TRAIN_ZIP_PATH)
+    test_members = get_jsonl_members(TEST_ZIP_PATH)
+    random.Random(SEED).shuffle(train_members)
+    random.Random(SEED + 1).shuffle(test_members)
+    log_info(
+        "data",
+        "Indexed JSONL shards",
+        train_shards=len(train_members),
+        test_shards=len(test_members)
     )
-
-
-    test_members = get_jsonl_members(
-
-        TEST_ZIP_PATH
-
-    )
-
-
-    random.Random(
-
-        SEED
-
-    ).shuffle(
-
-        train_members
-
-    )
-
-
-    random.Random(
-
-        SEED + 1
-
-    ).shuffle(
-
-        test_members
-
-    )
-
-
-    print(
-
-        "\nTrain JSONL:",
-
-        len(train_members)
-
-    )
-
-
-    print(
-
-        "Test JSONL:",
-
-        len(test_members)
-
-    )
-
 
     # ========================================================
     # EXTRACT API SEQUENCE
     # ========================================================
-
-    def extract_api_sequence(
-
-        imports_obj
-
-    ):
-
-
+    def extract_api_sequence(imports_obj):
         if not imports_obj:
-
             return ""
 
-
         tokens = []
-
-
-        if isinstance(
-
-            imports_obj,
-
-            dict
-
-        ):
-
-
+        if isinstance(imports_obj, dict):
             for _, funcs in imports_obj.items():
-
-
-                if isinstance(
-
-                    funcs,
-
-                    list
-
-                ):
-
-
+                if isinstance(funcs, list):
                     for fn in funcs:
-
-
                         if fn is not None:
-
-
-                            fn = str(
-
-                                fn
-
-                            ).strip()
-
-
+                            fn = str(fn).strip()
                             if fn:
-
-
-                                tokens.append(
-
-                                    fn.lower()
-
-                                )
-
-
-                elif isinstance(
-
-                    funcs,
-
-                    dict
-
-                ):
-
-
+                                tokens.append(fn.lower())
+                elif isinstance(funcs, dict):
                     for fn in funcs.keys():
-
-
                         if fn is not None:
-
-
-                            fn = str(
-
-                                fn
-
-                            ).strip()
-
-
+                            fn = str(fn).strip()
                             if fn:
-
-
-                                tokens.append(
-
-                                    fn.lower()
-
-                                )
-
-
-        elif isinstance(
-
-            imports_obj,
-
-            list
-
-        ):
-
-
+                                tokens.append(fn.lower())
+        elif isinstance(imports_obj, list):
             for fn in imports_obj:
-
-
                 if fn is not None:
-
-
-                    fn = str(
-
-                        fn
-
-                    ).strip()
-
-
+                    fn = str(fn).strip()
                     if fn:
+                        tokens.append(fn.lower())
 
-
-                        tokens.append(
-
-                            fn.lower()
-
-                        )
-
-
-        return " ".join(
-
-            tokens
-
-        )
-
+        return " ".join(tokens)
 
     # ========================================================
     # COLLECT DATA
     # ========================================================
-
-    def collect_data(
-
-        zip_path,
-
-        members,
-
-        target_per_class
-
-    ):
-
-
+    def collect_data(zip_path, members, target_per_class):
         benign = []
-
         malware = []
-
         seen_sha = set()
-
-
-        for member_idx, member in enumerate(
-
-            members
-
-        ):
-
-
-            if (
-
-                len(benign)
-
-                >= target_per_class
-
-                and
-
-                len(malware)
-
-                >= target_per_class
-
-            ):
-
+        for member_idx, member in enumerate(members):
+            if len(benign) >= target_per_class and len(malware) >= target_per_class:
                 break
 
-
-            print(
-
-                f"[{member_idx + 1}/{len(members)}]",
-
-                member
-
-            )
-
-
             try:
-
-
-                with zipfile.ZipFile(
-
-                    zip_path,
-
-                    "r"
-
-                ) as z:
-
-
-                    with z.open(
-
-                        member,
-
-                        "r"
-
-                    ) as f:
-
-
+                with zipfile.ZipFile(zip_path, "r") as z:
+                    with z.open(member, "r") as f:
                         for raw_line in f:
-
-
-                            if (
-
-                                len(benign)
-
-                                >= target_per_class
-
-                                and
-
-                                len(malware)
-
-                                >= target_per_class
-
-                            ):
-
+                            if len(benign) >= target_per_class and len(malware) >= target_per_class:
                                 break
 
-
                             try:
-
-
-                                obj = json.loads(
-
-                                    raw_line.decode(
-
-                                        "utf-8"
-
-                                    )
-
-                                )
-
-
+                                obj = json.loads(raw_line.decode("utf-8"))
                             except Exception:
-
                                 continue
 
-
-                            label = obj.get(
-
-                                "label"
-
-                            )
-
-
+                            label = obj.get("label")
                             try:
-
-
-                                label = int(
-
-                                    label
-
-                                )
-
+                                label = int(label)
                             except Exception:
-
                                 continue
 
-
-                            if label not in [
-
-                                0,
-
-                                1
-
-                            ]:
-
+                            if label not in [0, 1]:
                                 continue
 
-
-                            api_sequence = extract_api_sequence(
-
-                                obj.get(
-
-                                    "imports"
-
-                                )
-
-                            )
-
-
+                            api_sequence = extract_api_sequence(obj.get("imports"))
                             if not api_sequence:
-
                                 continue
 
-
-                            sha256 = str(
-
-                                obj.get(
-
-                                    "sha256",
-
-                                    ""
-
-                                )
-
-                            ).strip()
-
-
+                            sha256 = str(obj.get("sha256", "")).strip()
                             if not sha256:
-
                                 continue
-
 
                             if sha256 in seen_sha:
-
                                 continue
 
-
-                            seen_sha.add(
-
-                                sha256
-
-                            )
-
-
+                            seen_sha.add(sha256)
                             row = {
-
-                                "sha256":
-
-                                    sha256,
-
-                                "api_sequence":
-
-                                    api_sequence,
-
-                                "malware":
-
-                                    label,
-
-                                "week_id":
-
-                                    obj.get(
-
-                                        "week_id",
-
-                                        -1
-
-                                    )
-
+                                "sha256": sha256,
+                                "api_sequence": api_sequence,
+                                "malware": label,
+                                "week_id": obj.get("week_id", -1)
                             }
-
-
                             if label == 0:
-
-
                                 if len(benign) < target_per_class:
-
-
-                                    benign.append(
-
-                                        row
-
-                                    )
-
-
+                                    benign.append(row)
                             else:
-
-
                                 if len(malware) < target_per_class:
-
-
-                                    malware.append(
-
-                                        row
-
-                                    )
-
-
+                                    malware.append(row)
             except Exception as e:
-
-
-                print(
-
-                    "Skip:",
-
-                    e
-
+                log_warn(
+                    "data",
+                    "Skipped unreadable JSONL shard",
+                    shard=member,
+                    error_type=type(e).__name__,
+                    reason=str(e)
                 )
 
-
-            print(
-
-                "  Benign:",
-
-                len(benign),
-
-                "| Malware:",
-
-                len(malware)
-
+            log_info(
+                "data",
+                "Processed JSONL shard",
+                progress=f"{member_idx + 1}/{len(members)}",
+                shard=member,
+                benign=len(benign),
+                malware=len(malware),
+                target_per_class=target_per_class
             )
 
-
-        return (
-
-            benign,
-
-            malware
-
-        )
-
+        return (benign, malware)
 
     # ========================================================
     # COLLECT TRAIN
     # ========================================================
-
-    train_benign, train_malware = collect_data(
-
-        TRAIN_ZIP_PATH,
-
-        train_members,
-
-        RAW_TRAIN_EACH_CLASS
-
-    )
-
+    train_benign, train_malware = collect_data(TRAIN_ZIP_PATH, train_members, RAW_TRAIN_EACH_CLASS)
 
     # ========================================================
     # COLLECT TEST
     # ========================================================
-
-    test_benign, test_malware = collect_data(
-
-        TEST_ZIP_PATH,
-
-        test_members,
-
-        RAW_TEST_EACH_CLASS
-
-    )
-
-
+    test_benign, test_malware = collect_data(TEST_ZIP_PATH, test_members, RAW_TEST_EACH_CLASS)
     if not train_benign or not train_malware:
-
-        raise RuntimeError(
-
-            "❌ Không đủ train data."
-
-        )
-
+        raise RuntimeError("❌ Không đủ train data.")
 
     if not test_benign or not test_malware:
-
-        raise RuntimeError(
-
-            "❌ Không đủ test data."
-
-        )
-
+        raise RuntimeError("❌ Không đủ test data.")
 
     # ========================================================
     # DATAFRAME
     # ========================================================
-
-    train_raw = pd.DataFrame(
-
-        train_benign + train_malware
-
-    )
-
-
-    test_raw = pd.DataFrame(
-
-        test_benign + test_malware
-
-    )
-
-
-    train_raw = train_raw.drop_duplicates(
-
-        subset=[
-
-            "sha256"
-
-        ]
-
-    )
-
-
-    test_raw = test_raw.drop_duplicates(
-
-        subset=[
-
-            "sha256"
-
-        ]
-
-    )
-
+    train_raw = pd.DataFrame(train_benign + train_malware)
+    test_raw = pd.DataFrame(test_benign + test_malware)
+    train_raw = train_raw.drop_duplicates(subset=["sha256"])
+    test_raw = test_raw.drop_duplicates(subset=["sha256"])
 
     # ========================================================
     # BALANCE TRAIN
     # ========================================================
-
-    benign_train = train_raw[
-
-        train_raw["malware"] == 0
-
-    ]
-
-
-    malware_train = train_raw[
-
-        train_raw["malware"] == 1
-
-    ]
-
-
-    n_train = min(
-
-        TRAIN_EACH_CLASS,
-
-        len(benign_train),
-
-        len(malware_train)
-
-    )
-
-
+    benign_train = train_raw[train_raw["malware"] == 0]
+    malware_train = train_raw[train_raw["malware"] == 1]
+    n_train = min(TRAIN_EACH_CLASS, len(benign_train), len(malware_train))
     train_balanced = pd.concat(
-
         [
-
-            benign_train.sample(
-
-                n=n_train,
-
-                random_state=SEED
-
-            ),
-
-            malware_train.sample(
-
-                n=n_train,
-
-                random_state=SEED
-
-            )
-
+            benign_train.sample(n=n_train, random_state=SEED),
+            malware_train.sample(n=n_train, random_state=SEED)
         ],
-
         ignore_index=True
-
     )
-
-
-    train_balanced = train_balanced.sample(
-
-        frac=1,
-
-        random_state=SEED
-
-    ).reset_index(
-
-        drop=True
-
-    )
-
+    train_balanced = train_balanced.sample(frac=1, random_state=SEED).reset_index(drop=True)
 
     # ========================================================
     # TRAIN / VALIDATION
     # ========================================================
-
     train_df, val_df = train_test_split(
-
         train_balanced,
-
         test_size=0.1765,
-
         random_state=SEED,
-
         stratify=train_balanced["malware"]
-
     )
-
-
-    train_df = train_df.reset_index(
-
-        drop=True
-
-    )
-
-
-    val_df = val_df.reset_index(
-
-        drop=True
-
-    )
-
+    train_df = train_df.reset_index(drop=True)
+    val_df = val_df.reset_index(drop=True)
 
     # ========================================================
     # BALANCE TEST
     # ========================================================
-
-    benign_test = test_raw[
-
-        test_raw["malware"] == 0
-
-    ]
-
-
-    malware_test = test_raw[
-
-        test_raw["malware"] == 1
-
-    ]
-
-
-    n_test = min(
-
-        TEST_EACH_CLASS,
-
-        len(benign_test),
-
-        len(malware_test)
-
-    )
-
-
+    benign_test = test_raw[test_raw["malware"] == 0]
+    malware_test = test_raw[test_raw["malware"] == 1]
+    n_test = min(TEST_EACH_CLASS, len(benign_test), len(malware_test))
     test_df = pd.concat(
-
         [
-
-            benign_test.sample(
-
-                n=n_test,
-
-                random_state=SEED
-
-            ),
-
-            malware_test.sample(
-
-                n=n_test,
-
-                random_state=SEED
-
-            )
-
+            benign_test.sample(n=n_test, random_state=SEED),
+            malware_test.sample(n=n_test, random_state=SEED)
         ],
-
         ignore_index=True
-
     )
-
-
-    test_df = test_df.sample(
-
-        frac=1,
-
-        random_state=SEED
-
-    ).reset_index(
-
-        drop=True
-
-    )
-
+    test_df = test_df.sample(frac=1, random_state=SEED).reset_index(drop=True)
 
     # ========================================================
     # SAVE TO DRIVE
     # ========================================================
-
-    train_df.to_csv(
-
-        TRAIN_PATH,
-
-        index=False
-
-    )
-
-
-    val_df.to_csv(
-
-        VAL_PATH,
-
-        index=False
-
-    )
-
-
-    test_df.to_csv(
-
-        TEST_PATH,
-
-        index=False
-
-    )
-
-
+    train_df.to_csv(TRAIN_PATH, index=False)
+    val_df.to_csv(VAL_PATH, index=False)
+    test_df.to_csv(TEST_PATH, index=False)
     preprocess_info = {
-
-        "dataset":
-
-            DATASET_NAME,
-
-        "file_type":
-
-            DATASET_FILE_TYPE,
-
-        "train_each_class":
-
-            int(n_train),
-
-        "test_each_class":
-
-            int(n_test),
-
-        "train_size":
-
-            int(len(train_df)),
-
-        "validation_size":
-
-            int(len(val_df)),
-
-        "test_size":
-
-            int(len(test_df)),
-
-        "processed_columns": [
-
-            "sha256",
-
-            "api_sequence",
-
-            "malware",
-
-            "week_id"
-
-        ],
-
-        "model_input_columns": [
-
-            "api_sequence"
-
-        ],
-
-        "label_column":
-
-            "malware",
-
-        "api_source":
-
-            "imports",
-
-        "created_at":
-
-            datetime.now().isoformat()
-
+        "dataset": DATASET_NAME,
+        "file_type": DATASET_FILE_TYPE,
+        "train_each_class": int(n_train),
+        "test_each_class": int(n_test),
+        "train_size": int(len(train_df)),
+        "validation_size": int(len(val_df)),
+        "test_size": int(len(test_df)),
+        "processed_columns": ["sha256", "api_sequence", "malware", "week_id"],
+        "model_input_columns": ["api_sequence"],
+        "label_column": "malware",
+        "api_source": "imports",
+        "created_at": datetime.now().isoformat()
     }
+    with open(PREPROCESS_INFO_PATH, "w", encoding="utf-8") as f:
+        json.dump(preprocess_info, f, indent=2, ensure_ascii=False)
 
-
-    with open(
-
-        PREPROCESS_INFO_PATH,
-
-        "w",
-
-        encoding="utf-8"
-
-    ) as f:
-
-
-        json.dump(
-
-            preprocess_info,
-
-            f,
-
-            indent=2,
-
-            ensure_ascii=False
-
-        )
-
-
-    print(
-
-        "\n💾 PROCESSED DATA ĐÃ LƯU VÀO GOOGLE DRIVE"
-
+    log_info(
+        "data",
+        "Saved processed dataset to Google Drive",
+        train_path=TRAIN_PATH,
+        val_path=VAL_PATH,
+        test_path=TEST_PATH,
+        info_path=PREPROCESS_INFO_PATH
     )
-
 
     # ========================================================
     # DELETE ZIP
     # ========================================================
-
     if DELETE_RAW_ZIP_AFTER_PROCESS:
-
-
-        for path in [
-
-            TRAIN_ZIP_PATH,
-
-            TEST_ZIP_PATH
-
-        ]:
-
-
-            if os.path.exists(
-
-                path
-
-            ):
-
-
-                os.remove(
-
-                    path
-
-                )
-
-
-                print(
-
-                    "🗑️ Deleted:",
-
-                    path
-
-                )
-
+        for path in [TRAIN_ZIP_PATH, TEST_ZIP_PATH]:
+            if os.path.exists(path):
+                os.remove(path)
+                log_info("data", "Deleted temporary raw archive", path=path)
 
 # ============================================================
 # ALWAYS INSPECT PROCESSED DATA
 # ============================================================
-
-inspect_dataframe(
-
-    train_df,
-
-    "TRAIN"
-
-)
-
-
-inspect_dataframe(
-
-    val_df,
-
-    "VALIDATION"
-
-)
-
-
-inspect_dataframe(
-
-    test_df,
-
-    "TEST"
-
-)
-
+inspect_dataframe(train_df, "TRAIN")
+inspect_dataframe(val_df, "VALIDATION")
+inspect_dataframe(test_df, "TEST")
 
 # ============================================================
 # LABEL DISTRIBUTION
 # ============================================================
-
-inspect_labels(
-
-    train_df,
-
-    "TRAIN"
-
-)
-
-
-inspect_labels(
-
-    val_df,
-
-    "VALIDATION"
-
-)
-
-
-inspect_labels(
-
-    test_df,
-
-    "TEST"
-
-)
-
+inspect_labels(train_df, "TRAIN")
+inspect_labels(val_df, "VALIDATION")
+inspect_labels(test_df, "TEST")
 
 # ============================================================
 # API SEQUENCE
 # ============================================================
-
-inspect_api_sequences(
-
-    train_df,
-
-    "TRAIN"
-
-)
-
-
-inspect_api_sequences(
-
-    val_df,
-
-    "VALIDATION"
-
-)
-
-
-inspect_api_sequences(
-
-    test_df,
-
-    "TEST"
-
-)
-
+inspect_api_sequences(train_df, "TRAIN")
+inspect_api_sequences(val_df, "VALIDATION")
+inspect_api_sequences(test_df, "TEST")
 
 # ============================================================
 # MODEL INPUT
 # ============================================================
-
-explain_model_input(
-
-    train_df
-
-)
-
+explain_model_input(train_df)
 
 # ============================================================
 # FINAL SUMMARY
 # ============================================================
-
-print("\n" + "=" * 80)
-
-print(
-
-    "📊 FINAL DATA SUMMARY"
-
-)
-
-print("=" * 80)
-
-
-for name, df in [
-
-    ("Train", train_df),
-
-    ("Validation", val_df),
-
-    ("Test", test_df)
-
-]:
-
-
-    benign_count = int(
-
-        (df["malware"] == 0).sum()
-
+for name, df in [("Train", train_df), ("Validation", val_df), ("Test", test_df)]:
+    benign_count = int((df["malware"] == 0).sum())
+    malware_count = int((df["malware"] == 1).sum())
+    log_info(
+        "data",
+        "Final split summary",
+        split=name,
+        total=len(df),
+        benign=benign_count,
+        malware=malware_count
     )
 
-
-    malware_count = int(
-
-        (df["malware"] == 1).sum()
-
-    )
-
-
-    print(
-
-        f"{name}: {len(df)} "
-
-        f"| Benign: {benign_count} "
-
-        f"| Malware: {malware_count}"
-
-    )
-
-
-print("\n" + "=" * 80)
-
-print(
-
-    "✅ CELL 3 COMPLETE"
-
-)
-
-print("=" * 80)
-
-
+log_info("data", "Data preparation stage completed")
 gc.collect()
+
 
 # ============================================================
 # CELL 4 — DATASET + SEMALBERT
 # ============================================================
-
 import torch
 import torch.nn as nn
-
-from torch.utils.data import (
-
-    Dataset,
-
-    DataLoader
-
-)
-
-from transformers import (
-
-    AutoTokenizer,
-
-    AutoModel,
-
-    DataCollatorWithPadding
-
-)
-
+from torch.utils.data import Dataset, DataLoader
+from transformers import AutoTokenizer, AutoModel, DataCollatorWithPadding
 
 # ============================================================
 # TOKENIZER
 # ============================================================
-
-tokenizer = AutoTokenizer.from_pretrained(
-
-    MODEL_NAME,
-
-    cache_dir=HF_CACHE_DIR
-
-)
-
+tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, cache_dir=HF_CACHE_DIR)
 
 # ============================================================
 # DATASET
 # ============================================================
-
 class ApiDataset(Dataset):
+    def __init__(self, df):
+        self.texts = df["api_sequence"].astype(str).tolist()
+        self.labels = df["malware"].astype(int).tolist()
 
+    def __len__(self):
+        return len(self.labels)
 
-    def __init__(
-
-        self,
-
-        df
-
-    ):
-
-
-        self.texts = (
-
-            df["api_sequence"]
-
-            .astype(str)
-
-            .tolist()
-
-        )
-
-
-        self.labels = (
-
-            df["malware"]
-
-            .astype(int)
-
-            .tolist()
-
-        )
-
-
-    def __len__(
-
-        self
-
-    ):
-
-
-        return len(
-
-            self.labels
-
-        )
-
-
-    def __getitem__(
-
-        self,
-
-        idx
-
-    ):
-
-
-        enc = tokenizer(
-
-            self.texts[idx],
-
-            truncation=True,
-
-            max_length=MAX_LENGTH,
-
-            padding=False
-
-        )
-
-
+    def __getitem__(self, idx):
+        enc = tokenizer(self.texts[idx], truncation=True, max_length=MAX_LENGTH, padding=False)
         enc["labels"] = self.labels[idx]
-
-
         return enc
-
 
 # ============================================================
 # DATASET OBJECTS
 # ============================================================
-
-train_dataset = ApiDataset(
-
-    train_df
-
-)
-
-
-val_dataset = ApiDataset(
-
-    val_df
-
-)
-
-
-test_dataset = ApiDataset(
-
-    test_df
-
-)
-
+train_dataset = ApiDataset(train_df)
+val_dataset = ApiDataset(val_df)
+test_dataset = ApiDataset(test_df)
 
 # ============================================================
 # COLLATOR
 # ============================================================
-
-collator = DataCollatorWithPadding(
-
-    tokenizer=tokenizer,
-
-    return_tensors="pt"
-
-)
-
+collator = DataCollatorWithPadding(tokenizer=tokenizer, return_tensors="pt")
 
 # ============================================================
 # DATALOADERS
 # ============================================================
-
 train_loader = DataLoader(
-
     train_dataset,
-
     batch_size=BATCH_SIZE,
-
     shuffle=True,
-
     collate_fn=collator,
-
     num_workers=NUM_WORKERS,
-
     pin_memory=(DEVICE.type == "cuda")
-
 )
-
 
 val_loader = DataLoader(
-
     val_dataset,
-
     batch_size=BATCH_SIZE,
-
     shuffle=False,
-
     collate_fn=collator,
-
     num_workers=NUM_WORKERS,
-
     pin_memory=(DEVICE.type == "cuda")
-
 )
-
 
 test_loader = DataLoader(
-
     test_dataset,
-
     batch_size=BATCH_SIZE,
-
     shuffle=False,
-
     collate_fn=collator,
-
     num_workers=NUM_WORKERS,
-
     pin_memory=(DEVICE.type == "cuda")
-
 )
-
 
 # ============================================================
 # EXTERNAL ATTENTION
 # ============================================================
-
-class ExternalAttention(
-
-    nn.Module
-
-):
-
-
-    def __init__(
-
-        self,
-
-        hidden_size
-
-    ):
-
-
+class ExternalAttention(nn.Module):
+    def __init__(self, hidden_size):
         super().__init__()
-
-
-        self.score = nn.Linear(
-
-            hidden_size,
-
-            1
-
-        )
-
-
+        self.score = nn.Linear(hidden_size, 1)
         self.tanh = nn.Tanh()
 
-
-    def forward(
-
-        self,
-
-        x,
-
-        mask
-
-    ):
-
-
-        a = self.tanh(
-
-            self.score(x)
-
-        ).squeeze(-1)
-
-
-        a = a.masked_fill(
-
-            mask == 0,
-
-            -1e4
-
-        )
-
-
-        a = torch.softmax(
-
-            a,
-
-            dim=1
-
-        )
-
-
-        weighted = (
-
-            x *
-
-            a.unsqueeze(-1)
-
-        )
-
-
-        pooled = weighted.sum(
-
-            dim=1
-
-        )
-
-
-        return (
-
-            pooled,
-
-            a
-
-        )
-
+    def forward(self, x, mask):
+        a = self.tanh(self.score(x)).squeeze(-1)
+        a = a.masked_fill(mask == 0, -1e4)
+        a = torch.softmax(a, dim=1)
+        weighted = x * a.unsqueeze(-1)
+        pooled = weighted.sum(dim=1)
+        return (pooled, a)
 
 # ============================================================
 # SEMALBERT
 # ============================================================
-
-class SeMalBERT(
-
-    nn.Module
-
-):
-
-
-    def __init__(
-
-        self
-
-    ):
-
-
+class SeMalBERT(nn.Module):
+    def __init__(self):
         super().__init__()
-
-
-        self.bert = AutoModel.from_pretrained(
-
-            MODEL_NAME,
-
-            cache_dir=HF_CACHE_DIR
-
-        )
-
-
-        bert_hidden = (
-
-            self.bert.config.hidden_size
-
-        )
-
+        self.bert = AutoModel.from_pretrained(MODEL_NAME, cache_dir=HF_CACHE_DIR)
+        bert_hidden = self.bert.config.hidden_size
 
         # ====================================================
         # GRADIENT CHECKPOINTING
         # ====================================================
-
         if USE_GRADIENT_CHECKPOINTING:
-
-
             try:
-
                 self.bert.gradient_checkpointing_enable()
-
             except Exception:
-
                 pass
-
 
         # ====================================================
         # CNN
         # ====================================================
-
         self.convs = nn.ModuleList(
-
             [
-
                 nn.Conv1d(
-
                     bert_hidden,
-
                     CNN_CHANNELS,
-
                     kernel_size=k,
-
                     padding="same"
-
-                )
-
-                for k in CNN_KERNELS
-
+                ) for k in CNN_KERNELS
             ]
-
         )
-
-
         self.relu = nn.ReLU()
-
-
-        self.dropout = nn.Dropout(
-
-            DROPOUT
-
-        )
-
-
-        cnn_out = (
-
-            CNN_CHANNELS *
-
-            len(CNN_KERNELS)
-
-        )
-
+        self.dropout = nn.Dropout(DROPOUT)
+        cnn_out = CNN_CHANNELS * len(CNN_KERNELS)
 
         # ====================================================
         # LSTM
         # ====================================================
-
-        self.lstm = nn.LSTM(
-
-            input_size=cnn_out,
-
-            hidden_size=LSTM_HIDDEN,
-
-            batch_first=True
-
-        )
-
+        self.lstm = nn.LSTM(input_size=cnn_out, hidden_size=LSTM_HIDDEN, batch_first=True)
 
         # ====================================================
         # EXTERNAL ATTENTION
         # ====================================================
-
-        self.external_attention = ExternalAttention(
-
-            LSTM_HIDDEN
-
-        )
-
+        self.external_attention = ExternalAttention(LSTM_HIDDEN)
 
         # ====================================================
         # CLASSIFIER
         # ====================================================
+        self.classifier = nn.Linear(LSTM_HIDDEN, NUM_CLASSES)
 
-        self.classifier = nn.Linear(
-
-            LSTM_HIDDEN,
-
-            NUM_CLASSES
-
-        )
-
-
-    def forward(
-
-        self,
-
-        input_ids,
-
-        attention_mask
-
-    ):
-
-
-        bert_out = self.bert(
-
-            input_ids=input_ids,
-
-            attention_mask=attention_mask
-
-        ).last_hidden_state
-
-
-        x = bert_out.transpose(
-
-            1,
-
-            2
-
-        )
-
-
+    def forward(self, input_ids, attention_mask):
+        bert_out = self.bert(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+        x = bert_out.transpose(1, 2)
         conv_outputs = []
-
-
         for conv in self.convs:
-
-
             y = conv(x)
-
-
             y = self.relu(y)
-
-
             conv_outputs.append(y)
 
-
-        x = torch.cat(
-
-            conv_outputs,
-
-            dim=1
-
-        )
-
-
-        x = x.transpose(
-
-            1,
-
-            2
-
-        )
-
-
+        x = torch.cat(conv_outputs, dim=1)
+        x = x.transpose(1, 2)
         x = self.dropout(x)
-
-
         x, _ = self.lstm(x)
-
-
-        pooled, _ = (
-
-            self.external_attention(
-
-                x,
-
-                attention_mask
-
-            )
-
-        )
-
-
-        pooled = self.dropout(
-
-            pooled
-
-        )
-
-
-        logits = self.classifier(
-
-            pooled
-
-        )
-
-
+        pooled, _ = self.external_attention(x, attention_mask)
+        pooled = self.dropout(pooled)
+        logits = self.classifier(pooled)
         return logits
-
 
 # ============================================================
 # CREATE MODEL
 # ============================================================
-
-model = SeMalBERT().to(
-
-    DEVICE
-
-)
-
+model = SeMalBERT().to(DEVICE)
 
 # ============================================================
 # MODEL INFO
 # ============================================================
-
-total_params = sum(
-
-    p.numel()
-
-    for p in model.parameters()
-
+total_params = sum(p.numel() for p in model.parameters())
+trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+log_info(
+    "model",
+    "SeMalBERT initialized",
+    backbone=MODEL_NAME,
+    total_params=total_params,
+    trainable_params=trainable_params,
+    device=DEVICE,
+    grad_checkpointing=USE_GRADIENT_CHECKPOINTING
 )
 
-
-trainable_params = sum(
-
-    p.numel()
-
-    for p in model.parameters()
-
-    if p.requires_grad
-
-)
-
-
-print("=" * 80)
-
-print(
-
-    "✅ SEMALBERT READY"
-
-)
-
-print("=" * 80)
-
-print(
-
-    "Total Parameters:",
-
-    f"{total_params:,}"
-
-)
-
-print(
-
-    "Trainable Parameters:",
-
-    f"{trainable_params:,}"
-
-)
-
-print(
-
-    "Device:",
-
-    DEVICE
-
-)
-
-print("=" * 80)
 
 # Commented out IPython magic to ensure Python compatibility.
 # ============================================================
 # CELL 5 — TRAIN / LOAD MODEL
 # ============================================================
-
 import os
 import gc
-
 import numpy as np
 import pandas as pd
 import torch
-
-from sklearn.metrics import (
-
-    accuracy_score,
-
-    precision_score,
-
-    recall_score,
-
-    f1_score
-
-)
-
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
 
 # ============================================================
 # CLASS WEIGHT
 # ============================================================
-
-class_weights = torch.tensor(
-
-    [
-
-        1.0,
-
-        MALWARE_CLASS_WEIGHT
-
-    ],
-
-    dtype=torch.float32,
-
-    device=DEVICE
-
-)
-
-
-criterion = nn.CrossEntropyLoss(
-
-    weight=class_weights
-
-)
-
+class_weights = torch.tensor([1.0, MALWARE_CLASS_WEIGHT], dtype=torch.float32, device=DEVICE)
+criterion = nn.CrossEntropyLoss(weight=class_weights)
 
 # ============================================================
 # TRAIN FUNCTION
 # ============================================================
-
 def train_one_epoch():
-
-
     model.train()
-
-
     total_loss = 0.0
-
-
     all_preds = []
-
     all_labels = []
-
-
-    optimizer.zero_grad(
-
-        set_to_none=True
-
-    )
-
-
-    for step, batch in enumerate(
-
-        train_loader
-
-    ):
-
-
-        input_ids = batch[
-
-            "input_ids"
-
-        ].to(
-
-            DEVICE,
-
-            non_blocking=True
-
-        )
-
-
-        attention_mask = batch[
-
-            "attention_mask"
-
-        ].to(
-
-            DEVICE,
-
-            non_blocking=True
-
-        )
-
-
-        labels = batch[
-
-            "labels"
-
-        ].to(
-
-            DEVICE,
-
-            non_blocking=True
-
-        )
-
-
-        with torch.autocast(
-
-            device_type="cuda",
-
-            dtype=torch.float16,
-
-            enabled=USE_AMP
-
-        ):
-
-
-            logits = model(
-
-                input_ids,
-
-                attention_mask
-
-            )
-
-
-            loss = criterion(
-
-                logits,
-
-                labels
-
-            )
-
-
-        scaled_loss = (
-
-            loss
-
-            /
-
-            GRAD_ACCUM_STEPS
-
-        )
-
-
-        scaler.scale(
-
-            scaled_loss
-
-        ).backward()
-
-
-        should_step = (
-
-            ((step + 1) % GRAD_ACCUM_STEPS)
-
-            == 0
-
-            or
-
-            step == len(train_loader) - 1
-
-        )
-
-
+    optimizer.zero_grad(set_to_none=True)
+    for step, batch in enumerate(train_loader):
+        input_ids = batch["input_ids"].to(DEVICE, non_blocking=True)
+        attention_mask = batch["attention_mask"].to(DEVICE, non_blocking=True)
+        labels = batch["labels"].to(DEVICE, non_blocking=True)
+        with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=USE_AMP):
+            logits = model(input_ids, attention_mask)
+            loss = criterion(logits, labels)
+
+        scaled_loss = loss / GRAD_ACCUM_STEPS
+        scaler.scale(scaled_loss).backward()
+        should_step = ((step + 1) % GRAD_ACCUM_STEPS) == 0 or step == len(train_loader) - 1
         if should_step:
-
-
-            scaler.unscale_(
-
-                optimizer
-
-            )
-
-
-            torch.nn.utils.clip_grad_norm_(
-
-                model.parameters(),
-
-                GRAD_CLIP
-
-            )
-
-
-            scaler.step(
-
-                optimizer
-
-            )
-
-
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
+            scaler.step(optimizer)
             scaler.update()
-
-
-            optimizer.zero_grad(
-
-                set_to_none=True
-
-            )
-
+            optimizer.zero_grad(set_to_none=True)
 
         total_loss += loss.item()
+        preds = torch.argmax(logits, dim=1)
+        all_preds.extend(preds.detach().cpu().numpy().tolist())
+        all_labels.extend(labels.detach().cpu().numpy().tolist())
 
-
-        preds = torch.argmax(
-
-            logits,
-
-            dim=1
-
-        )
-
-
-        all_preds.extend(
-
-            preds.detach()
-
-            .cpu()
-
-            .numpy()
-
-            .tolist()
-
-        )
-
-
-        all_labels.extend(
-
-            labels.detach()
-
-            .cpu()
-
-            .numpy()
-
-            .tolist()
-
-        )
-
-
-    avg_loss = (
-
-        total_loss /
-
-        len(train_loader)
-
-    )
-
-
-    accuracy = accuracy_score(
-
-        all_labels,
-
-        all_preds
-
-    )
-
-
-    precision = precision_score(
-
-        all_labels,
-
-        all_preds,
-
-        zero_division=0
-
-    )
-
-
-    recall = recall_score(
-
-        all_labels,
-
-        all_preds,
-
-        zero_division=0
-
-    )
-
-
-    f1 = f1_score(
-
-        all_labels,
-
-        all_preds,
-
-        zero_division=0
-
-    )
-
-
-    return (
-
-        avg_loss,
-
-        accuracy,
-
-        precision,
-
-        recall,
-
-        f1
-
-    )
-
+    avg_loss = total_loss / len(train_loader)
+    accuracy = accuracy_score(all_labels, all_preds)
+    precision = precision_score(all_labels, all_preds, zero_division=0)
+    recall = recall_score(all_labels, all_preds, zero_division=0)
+    f1 = f1_score(all_labels, all_preds, zero_division=0)
+    return (avg_loss, accuracy, precision, recall, f1)
 
 # ============================================================
 # EVALUATE
 # ============================================================
-
 @torch.no_grad()
-
-def evaluate(
-
-    loader
-
-):
-
-
+def evaluate(loader):
     model.eval()
-
-
     total_loss = 0.0
-
-
     all_probs = []
-
     all_preds = []
-
     all_labels = []
-
-
     for batch in loader:
-
-
-        input_ids = batch[
-
-            "input_ids"
-
-        ].to(
-
-            DEVICE,
-
-            non_blocking=True
-
-        )
-
-
-        attention_mask = batch[
-
-            "attention_mask"
-
-        ].to(
-
-            DEVICE,
-
-            non_blocking=True
-
-        )
-
-
-        labels = batch[
-
-            "labels"
-
-        ].to(
-
-            DEVICE,
-
-            non_blocking=True
-
-        )
-
-
-        with torch.autocast(
-
-            device_type="cuda",
-
-            dtype=torch.float16,
-
-            enabled=USE_AMP
-
-        ):
-
-
-            logits = model(
-
-                input_ids,
-
-                attention_mask
-
-            )
-
-
-            loss = criterion(
-
-                logits,
-
-                labels
-
-            )
-
+        input_ids = batch["input_ids"].to(DEVICE, non_blocking=True)
+        attention_mask = batch["attention_mask"].to(DEVICE, non_blocking=True)
+        labels = batch["labels"].to(DEVICE, non_blocking=True)
+        with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=USE_AMP):
+            logits = model(input_ids, attention_mask)
+            loss = criterion(logits, labels)
 
         total_loss += loss.item()
-
-
-        probs = torch.softmax(
-
-            logits,
-
-            dim=1
-
-        )
-
-
-        preds = torch.argmax(
-
-            probs,
-
-            dim=1
-
-        )
-
-
-        all_probs.extend(
-
-            probs[:, 1]
-
-            .cpu()
-
-            .numpy()
-
-            .tolist()
-
-        )
-
-
-        all_preds.extend(
-
-            preds
-
-            .cpu()
-
-            .numpy()
-
-            .tolist()
-
-        )
-
-
-        all_labels.extend(
-
-            labels
-
-            .cpu()
-
-            .numpy()
-
-            .tolist()
-
-        )
-
-
-    avg_loss = (
-
-        total_loss /
-
-        len(loader)
-
-    )
-
-
-    accuracy = accuracy_score(
-
-        all_labels,
-
-        all_preds
-
-    )
-
-
-    precision = precision_score(
-
-        all_labels,
-
-        all_preds,
-
-        zero_division=0
-
-    )
-
-
-    recall = recall_score(
-
-        all_labels,
-
-        all_preds,
-
-        zero_division=0
-
-    )
-
-
-    f1 = f1_score(
-
-        all_labels,
-
-        all_preds,
-
-        zero_division=0
-
-    )
-
-
-    return (
-
-        avg_loss,
-
-        accuracy,
-
-        precision,
-
-        recall,
-
-        f1,
-
-        np.array(all_probs),
-
-        np.array(all_labels)
-
-    )
-
+        probs = torch.softmax(logits, dim=1)
+        preds = torch.argmax(probs, dim=1)
+        all_probs.extend(probs[:, 1].cpu().numpy().tolist())
+        all_preds.extend(preds.cpu().numpy().tolist())
+        all_labels.extend(labels.cpu().numpy().tolist())
+
+    avg_loss = total_loss / len(loader)
+    accuracy = accuracy_score(all_labels, all_preds)
+    precision = precision_score(all_labels, all_preds, zero_division=0)
+    recall = recall_score(all_labels, all_preds, zero_division=0)
+    f1 = f1_score(all_labels, all_preds, zero_division=0)
+    return (avg_loss, accuracy, precision, recall, f1, np.array(all_probs), np.array(all_labels))
 
 # ============================================================
 # OPTIMIZER
 # ============================================================
-
-optimizer = torch.optim.Adam(
-
-    model.parameters(),
-
-    lr=LEARNING_RATE
-
-)
-
+optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
 
 # ============================================================
 # AMP
 # ============================================================
-
-scaler = torch.cuda.amp.GradScaler(
-
-    enabled=USE_AMP
-
-)
-
+scaler = torch.cuda.amp.GradScaler(enabled=USE_AMP)
 
 # ============================================================
 # MODEL CONFIG
 # ============================================================
-
 MODEL_CONFIG = {
-
-    "model_name":
-
-        MODEL_NAME,
-
-    "max_length":
-
-        MAX_LENGTH,
-
-    "cnn_channels":
-
-        CNN_CHANNELS,
-
-    "cnn_kernels":
-
-        CNN_KERNELS,
-
-    "lstm_hidden":
-
-        LSTM_HIDDEN,
-
-    "dropout":
-
-        DROPOUT,
-
-    "num_classes":
-
-        NUM_CLASSES
-
+    "model_name": MODEL_NAME,
+    "max_length": MAX_LENGTH,
+    "cnn_channels": CNN_CHANNELS,
+    "cnn_kernels": CNN_KERNELS,
+    "lstm_hidden": LSTM_HIDDEN,
+    "dropout": DROPOUT,
+    "num_classes": NUM_CLASSES
 }
-
 
 # ============================================================
 # TRAIN
 # ============================================================
-
 if TRAIN_MODEL:
-
-
-    print("=" * 80)
-
-    print(
-
-        "🔥 START NEW TRAINING"
-
+    log_info(
+        "train",
+        "Training started",
+        epochs=EPOCHS,
+        lr=LEARNING_RATE,
+        patience=PATIENCE,
+        batch_size=BATCH_SIZE,
+        grad_accum=GRAD_ACCUM_STEPS,
+        malware_weight=MALWARE_CLASS_WEIGHT
     )
-
-    print("=" * 80)
-
-    print(
-
-        "Run ID:",
-
-        RUN_ID
-
-    )
-
-    print(
-
-        "Epochs:",
-
-        EPOCHS
-
-    )
-
-    print(
-
-        "Learning rate:",
-
-        LEARNING_RATE
-
-    )
-
-    print(
-
-        "Patience:",
-
-        PATIENCE
-
-    )
-
-    print(
-
-        "Batch:",
-
-        BATCH_SIZE
-
-    )
-
-    print(
-
-        "Malware weight:",
-
-        MALWARE_CLASS_WEIGHT
-
-    )
-
-    print("=" * 80)
-
-
     history = []
-
-
     best_recall = -1.0
-
     best_f1 = -1.0
-
     best_precision = -1.0
-
     best_epoch = -1
-
     patience_count = 0
-
-
-    for epoch in range(
-
-        1,
-
-        EPOCHS + 1
-
-    ):
-
-
-        (
-
-            train_loss,
-
-            train_acc,
-
-            train_precision,
-
-            train_recall,
-
-            train_f1
-
-        ) = train_one_epoch()
-
-
-        (
-
-            val_loss,
-
-            val_acc,
-
-            val_precision,
-
-            val_recall,
-
-            val_f1,
-
-            _,
-
-            _
-
-        ) = evaluate(
-
-            val_loader
-
-        )
-
+    for epoch in range(1, EPOCHS + 1):
+        (train_loss, train_acc, train_precision, train_recall, train_f1) = train_one_epoch()
+        (val_loss, val_acc, val_precision, val_recall, val_f1, _, _) = evaluate(val_loader)
 
         # ====================================================
         # HISTORY ROW
         # ====================================================
-
-        history.append({
-
-            "run_id":
-
-                RUN_ID,
-
-            "epoch":
-
-                epoch,
-
-            "train_loss":
-
-                train_loss,
-
-            "train_accuracy":
-
-                train_acc,
-
-            "train_precision":
-
-                train_precision,
-
-            "train_recall":
-
-                train_recall,
-
-            "train_f1":
-
-                train_f1,
-
-            "val_loss":
-
-                val_loss,
-
-            "val_accuracy":
-
-                val_acc,
-
-            "val_precision":
-
-                val_precision,
-
-            "val_recall":
-
-                val_recall,
-
-            "val_f1":
-
-                val_f1
-
-        })
-
-
-        hist_df = pd.DataFrame(
-
-            history
-
+        history.append(
+            {
+                "run_id": RUN_ID,
+                "epoch": epoch,
+                "train_loss": train_loss,
+                "train_accuracy": train_acc,
+                "train_precision": train_precision,
+                "train_recall": train_recall,
+                "train_f1": train_f1,
+                "val_loss": val_loss,
+                "val_accuracy": val_acc,
+                "val_precision": val_precision,
+                "val_recall": val_recall,
+                "val_f1": val_f1
+            }
         )
-
+        hist_df = pd.DataFrame(history)
 
         # ====================================================
         # SAVE HISTORY EVERY EPOCH
         # ====================================================
-
-        history_path = os.path.join(
-
-            HISTORY_DIR,
-
-            f"history_{RUN_ID}.csv"
-
-        )
-
-
-        hist_df.to_csv(
-
-            history_path,
-
-            index=False
-
-        )
-
-
-        hist_df.to_csv(
-
-            os.path.join(
-
-                HISTORY_DIR,
-
-                "latest_history.csv"
-
-            ),
-
-            index=False
-
-        )
-
+        history_path = os.path.join(HISTORY_DIR, f"history_{RUN_ID}.csv")
+        hist_df.to_csv(history_path, index=False)
+        hist_df.to_csv(os.path.join(HISTORY_DIR, "latest_history.csv"), index=False)
 
         # ====================================================
         # CHECK BEST MODEL
@@ -4359,2450 +1261,526 @@ if TRAIN_MODEL:
         # SECONDARY:
         #     F1
         # ====================================================
-
         improved = False
-
-
         if val_recall > best_recall:
-
-
             improved = True
-
-
-        elif (
-
-            val_recall == best_recall
-
-            and
-
-            val_f1 > best_f1
-
-        ):
-
-
+        elif val_recall == best_recall and val_f1 > best_f1:
             improved = True
-
 
         if improved:
-
-
             best_recall = val_recall
-
             best_f1 = val_f1
-
             best_precision = val_precision
-
             best_epoch = epoch
-
             patience_count = 0
-
-
             checkpoint = {
-
-                "state_dict":
-
-                    model.state_dict(),
-
-                "run_id":
-
-                    RUN_ID,
-
-                "epoch":
-
-                    epoch,
-
-                "val_recall":
-
-                    val_recall,
-
-                "val_precision":
-
-                    val_precision,
-
-                "val_f1":
-
-                    val_f1,
-
-                "model_config":
-
-                    MODEL_CONFIG,
-
-                "malware_class_weight":
-
-                    MALWARE_CLASS_WEIGHT
-
+                "state_dict": model.state_dict(),
+                "run_id": RUN_ID,
+                "epoch": epoch,
+                "val_recall": val_recall,
+                "val_precision": val_precision,
+                "val_f1": val_f1,
+                "model_config": MODEL_CONFIG,
+                "malware_class_weight": MALWARE_CLASS_WEIGHT
             }
-
 
             # =================================================
             # CURRENT BEST MODEL
             # =================================================
-
-            torch.save(
-
-                checkpoint,
-
-                BEST_MODEL_PATH
-
-            )
-
+            torch.save(checkpoint, BEST_MODEL_PATH)
 
             # =================================================
             # HISTORICAL COPY
             # =================================================
-
-            historical_path = os.path.join(
-
-                MODEL_DIR,
-
-                f"best_model_{RUN_ID}.pt"
-
-            )
-
-
-            torch.save(
-
-                checkpoint,
-
-                historical_path
-
-            )
-
-
+            historical_path = os.path.join(MODEL_DIR, f"best_model_{RUN_ID}.pt")
+            torch.save(checkpoint, historical_path)
         else:
-
-
             patience_count += 1
 
-
         # ====================================================
-        # PRINT
+        # LOG EPOCH METRICS
         # ====================================================
-
-        print(
-
-            f"Epoch {epoch}/{EPOCHS} | "
-
-            f"Train Loss: {train_loss:.4f} | "
-
-            f"Train Acc: {train_acc:.4f} | "
-
-            f"Train Recall: {train_recall:.4f} | "
-
-            f"Val Loss: {val_loss:.4f} | "
-
-            f"Val Acc: {val_acc:.4f} | "
-
-            f"Val Recall: {val_recall:.4f} | "
-
-            f"Val F1: {val_f1:.4f}"
-
+        log_info(
+            "train",
+            "Epoch completed",
+            epoch=f"{epoch}/{EPOCHS}",
+            train_loss=round(float(train_loss), 4),
+            train_acc=round(float(train_acc), 4),
+            train_recall=round(float(train_recall), 4),
+            val_loss=round(float(val_loss), 4),
+            val_acc=round(float(val_acc), 4),
+            val_recall=round(float(val_recall), 4),
+            val_f1=round(float(val_f1), 4),
+            checkpoint_saved=improved,
+            patience=f"{patience_count}/{PATIENCE}"
         )
-
 
         # ====================================================
         # EARLY STOPPING
         # ====================================================
-
         if patience_count >= PATIENCE:
-
-
-            print(
-
-                "\n⏹️ Early stopping."
-
+            log_warn(
+                "train",
+                "Early stopping triggered",
+                stopped_epoch=epoch,
+                best_epoch=best_epoch,
+                patience=PATIENCE
             )
-
-
             break
 
-
-    print("\n" + "=" * 80)
-
-    print(
-
-        "✅ TRAIN COMPLETE"
-
+    log_info(
+        "train",
+        "Training completed",
+        best_epoch=best_epoch,
+        best_val_recall=round(float(best_recall), 4),
+        best_val_precision=round(float(best_precision), 4),
+        best_val_f1=round(float(best_f1), 4),
+        model_path=BEST_MODEL_PATH,
+        history_path=os.path.join(HISTORY_DIR, "latest_history.csv")
     )
-
-    print("=" * 80)
-
-    print(
-
-        "Best Epoch:",
-
-        best_epoch
-
-    )
-
-    print(
-
-        "Best Val Recall:",
-
-        round(
-
-            best_recall,
-
-            4
-
-        )
-
-    )
-
-    print(
-
-        "Best Val Precision:",
-
-        round(
-
-            best_precision,
-
-            4
-
-        )
-
-    )
-
-    print(
-
-        "Best Val F1:",
-
-        round(
-
-            best_f1,
-
-            4
-
-        )
-
-    )
-
-    print(
-
-        "Model saved:",
-
-        BEST_MODEL_PATH
-
-    )
-
-    print(
-
-        "History saved:",
-
-        os.path.join(
-
-            HISTORY_DIR,
-
-            "latest_history.csv"
-
-        )
-
-    )
-
-    print("=" * 80)
-
 
 # ============================================================
 # LOAD ONLY
 # ============================================================
-
 else:
-
-
-    if not os.path.exists(
-
-        BEST_MODEL_PATH
-
-    ):
-
-
+    if not os.path.exists(BEST_MODEL_PATH):
+        log_error("train", "Checkpoint not found on Google Drive", path=BEST_MODEL_PATH)
         raise FileNotFoundError(
-
-            "❌ Không tìm thấy best_model.pt trên Google Drive.\n"
-
+            "Không tìm thấy best_model.pt trên Google Drive.\n"
             "Hãy đặt TRAIN_MODEL = True và train ít nhất một lần."
-
         )
 
-
-    checkpoint = torch.load(
-
-        BEST_MODEL_PATH,
-
-        map_location=DEVICE,
-
-        weights_only=False
-
-    )
-
-
-    model.load_state_dict(
-
-        checkpoint["state_dict"]
-
-    )
-
-
-    model.to(
-
-        DEVICE
-
-    )
-
-
+    checkpoint = torch.load(BEST_MODEL_PATH, map_location=DEVICE, weights_only=False)
+    model.load_state_dict(checkpoint["state_dict"])
+    model.to(DEVICE)
     model.eval()
-
-
-    print("=" * 80)
-
-    print(
-
-        "✅ LOAD MODEL TỪ GOOGLE DRIVE"
-
+    log_info(
+        "train",
+        "Loaded pretrained checkpoint from Google Drive",
+        checkpoint_run_id=checkpoint.get("run_id", "unknown"),
+        epoch=checkpoint.get("epoch", "unknown"),
+        val_recall=checkpoint.get("val_recall", "unknown"),
+        val_precision=checkpoint.get("val_precision", "unknown"),
+        val_f1=checkpoint.get("val_f1", "unknown"),
+        path=BEST_MODEL_PATH
     )
 
-    print("=" * 80)
-
-    print(
-
-        "Run:",
-
-        checkpoint.get(
-
-            "run_id",
-
-            "unknown"
-
-        )
-
-    )
-
-    print(
-
-        "Epoch:",
-
-        checkpoint.get(
-
-            "epoch",
-
-            "unknown"
-
-        )
-
-    )
-
-    print(
-
-        "Val Recall:",
-
-        checkpoint.get(
-
-            "val_recall",
-
-            "unknown"
-
-        )
-
-    )
-
-    print(
-
-        "Val Precision:",
-
-        checkpoint.get(
-
-            "val_precision",
-
-            "unknown"
-
-        )
-
-    )
-
-    print(
-
-        "Val F1:",
-
-        checkpoint.get(
-
-            "val_f1",
-
-            "unknown"
-
-        )
-
-    )
-
-    print("=" * 80)
-
-
-print(
-
-    "\n✅ CELL 5 COMPLETE"
-
-)
-
-
+log_info("train", "Model training/loading stage completed")
 gc.collect()
-
-
 if torch.cuda.is_available():
-
     torch.cuda.empty_cache()
+
 
 # ============================================================
 # CELL 6 — TEST + 3 PLOTS
 # ============================================================
-
 import os
 import json
 import gc
-
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
 import torch
-
 from sklearn.metrics import (
-
     accuracy_score,
-
     precision_score,
-
     recall_score,
-
     f1_score,
-
     confusion_matrix,
-
     classification_report
-
 )
-
 
 # ============================================================
 # LOAD BEST MODEL
 # ============================================================
+if not os.path.exists(BEST_MODEL_PATH):
+    log_error("eval", "Checkpoint not found for evaluation", path=BEST_MODEL_PATH)
+    raise FileNotFoundError("Không tìm thấy best_model.pt trên Google Drive.")
 
-if not os.path.exists(
-
-    BEST_MODEL_PATH
-
-):
-
-
-    raise FileNotFoundError(
-
-        "❌ Không tìm thấy best_model.pt trên Google Drive."
-
-    )
-
-
-checkpoint = torch.load(
-
-    BEST_MODEL_PATH,
-
-    map_location=DEVICE,
-
-    weights_only=False
-
-)
-
-
-model.load_state_dict(
-
-    checkpoint["state_dict"]
-
-)
-
-
-model.to(
-
-    DEVICE
-
-)
-
-
+checkpoint = torch.load(BEST_MODEL_PATH, map_location=DEVICE, weights_only=False)
+model.load_state_dict(checkpoint["state_dict"])
+model.to(DEVICE)
 model.eval()
-
-
-print("=" * 80)
-
-print(
-
-    "✅ MODEL LOADED FOR TEST"
-
+log_info(
+    "eval",
+    "Checkpoint loaded for evaluation",
+    checkpoint_run_id=checkpoint.get("run_id", "unknown"),
+    best_epoch=checkpoint.get("epoch", "unknown"),
+    path=BEST_MODEL_PATH
 )
-
-print("=" * 80)
-
-print(
-
-    "Run:",
-
-    checkpoint.get(
-
-        "run_id",
-
-        "unknown"
-
-    )
-
-)
-
-print(
-
-    "Best Epoch:",
-
-    checkpoint.get(
-
-        "epoch",
-
-        "unknown"
-
-    )
-
-)
-
-print("=" * 80)
-
 
 # ============================================================
 # LOAD HISTORY
 # ============================================================
-
-latest_history_path = os.path.join(
-
-    HISTORY_DIR,
-
-    "latest_history.csv"
-
-)
-
-
-if os.path.exists(
-
-    latest_history_path
-
-):
-
-
-    hist_df = pd.read_csv(
-
-        latest_history_path
-
-    )
-
-
+latest_history_path = os.path.join(HISTORY_DIR, "latest_history.csv")
+if os.path.exists(latest_history_path):
+    hist_df = pd.read_csv(latest_history_path)
+    log_info("eval", "Loaded training history", path=latest_history_path, epochs=len(hist_df))
 else:
-
-
     hist_df = None
-
-
-    print(
-
-        "⚠️ Không có latest_history.csv."
-
-    )
-
+    log_warn("eval", "Training history file not found; skipping training curves", path=latest_history_path)
 
 # ============================================================
 # VALIDATION PROBABILITY
 # ============================================================
-
 val_probs = []
-
 val_labels = []
-
-
 with torch.no_grad():
-
-
     for batch in val_loader:
+        input_ids = batch["input_ids"].to(DEVICE, non_blocking=True)
+        attention_mask = batch["attention_mask"].to(DEVICE, non_blocking=True)
+        labels = batch["labels"].to(DEVICE, non_blocking=True)
+        with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=USE_AMP):
+            logits = model(input_ids, attention_mask)
 
+        probs = torch.softmax(logits, dim=1)
+        val_probs.extend(probs[:, 1].cpu().numpy().tolist())
+        val_labels.extend(labels.cpu().numpy().tolist())
 
-        input_ids = batch[
-
-            "input_ids"
-
-        ].to(
-
-            DEVICE,
-
-            non_blocking=True
-
-        )
-
-
-        attention_mask = batch[
-
-            "attention_mask"
-
-        ].to(
-
-            DEVICE,
-
-            non_blocking=True
-
-        )
-
-
-        labels = batch[
-
-            "labels"
-
-        ].to(
-
-            DEVICE,
-
-            non_blocking=True
-
-        )
-
-
-        with torch.autocast(
-
-            device_type="cuda",
-
-            dtype=torch.float16,
-
-            enabled=USE_AMP
-
-        ):
-
-
-            logits = model(
-
-                input_ids,
-
-                attention_mask
-
-            )
-
-
-        probs = torch.softmax(
-
-            logits,
-
-            dim=1
-
-        )
-
-
-        val_probs.extend(
-
-            probs[:, 1]
-
-            .cpu()
-
-            .numpy()
-
-            .tolist()
-
-        )
-
-
-        val_labels.extend(
-
-            labels
-
-            .cpu()
-
-            .numpy()
-
-            .tolist()
-
-        )
-
-
-val_probs = np.array(
-
-    val_probs
-
-)
-
-
-val_labels = np.array(
-
-    val_labels
-
-)
-
+val_probs = np.array(val_probs)
+val_labels = np.array(val_labels)
 
 # ============================================================
 # FIND THRESHOLD
 # ============================================================
-
 threshold_results = []
-
-
-threshold_values = np.arange(
-
-    THRESHOLD_START,
-
-    THRESHOLD_END + THRESHOLD_STEP,
-
-    THRESHOLD_STEP
-
-)
-
-
+threshold_values = np.arange(THRESHOLD_START, THRESHOLD_END + THRESHOLD_STEP, THRESHOLD_STEP)
 for threshold in threshold_values:
-
-
-    threshold_preds = (
-
-        val_probs >= threshold
-
-    ).astype(int)
-
-
-    p = precision_score(
-
-        val_labels,
-
-        threshold_preds,
-
-        zero_division=0
-
+    threshold_preds = (val_probs >= threshold).astype(int)
+    p = precision_score(val_labels, threshold_preds, zero_division=0)
+    r = recall_score(val_labels, threshold_preds, zero_division=0)
+    f = f1_score(val_labels, threshold_preds, zero_division=0)
+    threshold_results.append(
+        {
+            "threshold": float(round(threshold, 2)),
+            "precision": float(p),
+            "recall": float(r),
+            "f1": float(f)
+        }
     )
 
-
-    r = recall_score(
-
-        val_labels,
-
-        threshold_preds,
-
-        zero_division=0
-
-    )
-
-
-    f = f1_score(
-
-        val_labels,
-
-        threshold_preds,
-
-        zero_division=0
-
-    )
-
-
-    threshold_results.append({
-
-        "threshold":
-
-            float(
-
-                round(
-
-                    threshold,
-
-                    2
-
-                )
-
-            ),
-
-        "precision":
-
-            float(p),
-
-        "recall":
-
-            float(r),
-
-        "f1":
-
-            float(f)
-
-    })
-
-
-threshold_df = pd.DataFrame(
-
-    threshold_results
-
-)
-
+threshold_df = pd.DataFrame(threshold_results)
 
 # ============================================================
 # SELECT THRESHOLD
 # ============================================================
-
-valid_thresholds = threshold_df[
-
-    threshold_df["precision"]
-
-    >=
-
-    TARGET_PRECISION
-
-]
-
-
+valid_thresholds = threshold_df[threshold_df["precision"] >= TARGET_PRECISION]
 if len(valid_thresholds) > 0:
-
-
-    max_recall = valid_thresholds[
-
-        "recall"
-
-    ].max()
-
-
-    candidates = valid_thresholds[
-
-        valid_thresholds["recall"]
-
-        ==
-
-        max_recall
-
-    ]
-
-
-    candidates = candidates.sort_values(
-
-        [
-
-            "precision",
-
-            "threshold"
-
-        ],
-
-        ascending=[
-
-            False,
-
-            False
-
-        ]
-
-    )
-
-
-    best_threshold = float(
-
-        candidates.iloc[0]["threshold"]
-
-    )
-
-
+    max_recall = valid_thresholds["recall"].max()
+    candidates = valid_thresholds[valid_thresholds["recall"] == max_recall]
+    candidates = candidates.sort_values(["precision", "threshold"], ascending=[False, False])
+    best_threshold = float(candidates.iloc[0]["threshold"])
 else:
+    candidates = threshold_df.sort_values(["recall", "precision"], ascending=[False, False])
+    best_threshold = float(candidates.iloc[0]["threshold"])
 
-
-    candidates = threshold_df.sort_values(
-
-        [
-
-            "recall",
-
-            "precision"
-
-        ],
-
-        ascending=[
-
-            False,
-
-            False
-
-        ]
-
-    )
-
-
-    best_threshold = float(
-
-        candidates.iloc[0]["threshold"]
-
-    )
-
-
-selected_threshold_row = threshold_df[
-
-    threshold_df["threshold"]
-
-    ==
-
-    best_threshold
-
-].iloc[0]
-
-
-validation_precision = float(
-
-    selected_threshold_row["precision"]
-
+selected_threshold_row = threshold_df[threshold_df["threshold"] == best_threshold].iloc[0]
+validation_precision = float(selected_threshold_row["precision"])
+validation_recall = float(selected_threshold_row["recall"])
+validation_f1 = float(selected_threshold_row["f1"])
+log_info(
+    "eval",
+    "Validation threshold selected",
+    target_precision=TARGET_PRECISION,
+    selected_threshold=round(best_threshold, 2),
+    val_precision=round(validation_precision, 4),
+    val_recall=round(validation_recall, 4),
+    val_f1=round(validation_f1, 4)
 )
-
-
-validation_recall = float(
-
-    selected_threshold_row["recall"]
-
-)
-
-
-validation_f1 = float(
-
-    selected_threshold_row["f1"]
-
-)
-
-
-print("=" * 80)
-
-print(
-
-    "🎯 VALIDATION THRESHOLD"
-
-)
-
-print("=" * 80)
-
-print(
-
-    "Target Precision:",
-
-    TARGET_PRECISION
-
-)
-
-print(
-
-    "Selected Threshold:",
-
-    round(
-
-        best_threshold,
-
-        2
-
-    )
-
-)
-
-print(
-
-    "Validation Precision:",
-
-    round(
-
-        validation_precision,
-
-        4
-
-    )
-
-)
-
-print(
-
-    "Validation Recall:",
-
-    round(
-
-        validation_recall,
-
-        4
-
-    )
-
-)
-
-print(
-
-    "Validation F1:",
-
-    round(
-
-        validation_f1,
-
-        4
-
-    )
-
-)
-
-print("=" * 80)
-
 
 # ============================================================
 # TEST
 # ============================================================
-
 all_probs = []
-
 all_preds = []
-
 all_labels = []
-
-
 with torch.no_grad():
-
-
     for batch in test_loader:
-
-
-        input_ids = batch[
-
-            "input_ids"
-
-        ].to(
-
-            DEVICE,
-
-            non_blocking=True
-
-        )
-
-
-        attention_mask = batch[
-
-            "attention_mask"
-
-        ].to(
-
-            DEVICE,
-
-            non_blocking=True
-
-        )
-
-
-        labels = batch[
-
-            "labels"
-
-        ].to(
-
-            DEVICE,
-
-            non_blocking=True
-
-        )
-
-
-        with torch.autocast(
-
-            device_type="cuda",
-
-            dtype=torch.float16,
-
-            enabled=USE_AMP
-
-        ):
-
-
-            logits = model(
-
-                input_ids,
-
-                attention_mask
-
-            )
-
-
-        probs = torch.softmax(
-
-            logits,
-
-            dim=1
-
-        )
-
-
-        preds = (
-
-            probs[:, 1]
-
-            >=
-
-            best_threshold
-
-        ).long()
-
-
-        all_probs.extend(
-
-            probs[:, 1]
-
-            .cpu()
-
-            .numpy()
-
-            .tolist()
-
-        )
-
-
-        all_preds.extend(
-
-            preds
-
-            .cpu()
-
-            .numpy()
-
-            .tolist()
-
-        )
-
-
-        all_labels.extend(
-
-            labels
-
-            .cpu()
-
-            .numpy()
-
-            .tolist()
-
-        )
-
+        input_ids = batch["input_ids"].to(DEVICE, non_blocking=True)
+        attention_mask = batch["attention_mask"].to(DEVICE, non_blocking=True)
+        labels = batch["labels"].to(DEVICE, non_blocking=True)
+        with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=USE_AMP):
+            logits = model(input_ids, attention_mask)
+
+        probs = torch.softmax(logits, dim=1)
+        preds = (probs[:, 1] >= best_threshold).long()
+        all_probs.extend(probs[:, 1].cpu().numpy().tolist())
+        all_preds.extend(preds.cpu().numpy().tolist())
+        all_labels.extend(labels.cpu().numpy().tolist())
 
 # ============================================================
 # METRICS
 # ============================================================
-
-accuracy = accuracy_score(
-
-    all_labels,
-
-    all_preds
-
-)
-
-
-precision = precision_score(
-
-    all_labels,
-
-    all_preds,
-
-    zero_division=0
-
-)
-
-
-recall = recall_score(
-
-    all_labels,
-
-    all_preds,
-
-    zero_division=0
-
-)
-
-
-f1 = f1_score(
-
-    all_labels,
-
-    all_preds,
-
-    zero_division=0
-
-)
-
-
-cm = confusion_matrix(
-
-    all_labels,
-
-    all_preds
-
-)
-
-
+accuracy = accuracy_score(all_labels, all_preds)
+precision = precision_score(all_labels, all_preds, zero_division=0)
+recall = recall_score(all_labels, all_preds, zero_division=0)
+f1 = f1_score(all_labels, all_preds, zero_division=0)
+cm = confusion_matrix(all_labels, all_preds)
 report = classification_report(
-
     all_labels,
-
     all_preds,
-
-    target_names=[
-
-        "Benign",
-
-        "Malware"
-
-    ],
-
+    target_names=["Benign", "Malware"],
     output_dict=True,
-
     zero_division=0
-
 )
-
 
 # ============================================================
 # CONFUSION MATRIX VALUES
 # ============================================================
-
-tn = int(
-
-    cm[0, 0]
-
-)
-
-
-fp = int(
-
-    cm[0, 1]
-
-)
-
-
-fn = int(
-
-    cm[1, 0]
-
-)
-
-
-tp = int(
-
-    cm[1, 1]
-
-)
-
+tn = int(cm[0, 0])
+fp = int(cm[0, 1])
+fn = int(cm[1, 0])
+tp = int(cm[1, 1])
 
 # ============================================================
-# PRINT TEST RESULT
+# LOG TEST RESULT
 # ============================================================
-
-print("\n" + "=" * 80)
-
-print(
-
-    "📊 TEST RESULTS"
-
+log_info(
+    "eval",
+    "Test evaluation completed",
+    threshold=round(best_threshold, 2),
+    accuracy=round(float(accuracy), 4),
+    precision=round(float(precision), 4),
+    recall=round(float(recall), 4),
+    f1=round(float(f1), 4),
+    malware_recall_pct=round(float(recall * 100), 2),
+    tn=tn,
+    fp=fp,
+    fn=fn,
+    tp=tp
 )
-
-print("=" * 80)
-
-print(
-
-    "Threshold:",
-
-    round(
-
-        best_threshold,
-
-        2
-
-    )
-
-)
-
-print(
-
-    "Accuracy :",
-
-    round(
-
-        accuracy,
-
-        4
-
-    )
-
-)
-
-print(
-
-    "Precision:",
-
-    round(
-
-        precision,
-
-        4
-
-    )
-
-)
-
-print(
-
-    "Recall   :",
-
-    round(
-
-        recall,
-
-        4
-
-    )
-
-)
-
-print(
-
-    "F1       :",
-
-    round(
-
-        f1,
-
-        4
-
-    )
-
-)
-
-print()
-
-print(
-
-    "True Negative  :",
-
-    tn
-
-)
-
-print(
-
-    "False Positive :",
-
-    fp
-
-)
-
-print(
-
-    "False Negative :",
-
-    fn
-
-)
-
-print(
-
-    "True Positive  :",
-
-    tp
-
-)
-
-print()
-
-print(
-
-    "Malware Recall:",
-
-    f"{recall * 100:.2f}%"
-
-)
-
-print("=" * 80)
-
 
 # ============================================================
 # SAVE CONFUSION MATRIX CSV
 # ============================================================
-
-cm_df = pd.DataFrame(
-
-    cm,
-
-    index=[
-
-        "Benign",
-
-        "Malware"
-
-    ],
-
-    columns=[
-
-        "Benign",
-
-        "Malware"
-
-    ]
-
-)
-
-
-cm_path = os.path.join(
-
-    RESULT_DIR,
-
-    f"confusion_matrix_{RUN_ID}.csv"
-
-)
-
-
-cm_df.to_csv(
-
-    cm_path
-
-)
-
+cm_df = pd.DataFrame(cm, index=["Benign", "Malware"], columns=["Benign", "Malware"])
+cm_path = os.path.join(RESULT_DIR, f"confusion_matrix_{RUN_ID}.csv")
+cm_df.to_csv(cm_path)
 
 # ============================================================
 # SAVE HISTORY COPY
 # ============================================================
-
 if hist_df is not None:
-
-
-    hist_df.to_csv(
-
-        os.path.join(
-
-            HISTORY_DIR,
-
-            "latest_history.csv"
-
-        ),
-
-        index=False
-
-    )
-
+    hist_df.to_csv(os.path.join(HISTORY_DIR, "latest_history.csv"), index=False)
 
 # ============================================================
 # PLOT 1 — TRAIN / VALIDATION LOSS
 # ============================================================
-
 if hist_df is not None:
-
-
-    plt.figure(
-
-        figsize=(9, 5.5),
-
-        facecolor="white"
-
-    )
-
-
+    plt.figure(figsize=(9, 5.5), facecolor="white")
     plt.plot(
-
         hist_df["epoch"],
-
         hist_df["train_loss"],
-
         marker="o",
-
         linewidth=2.5,
-
         markersize=6,
-
         color="#4C78A8",
-
         label="Train Loss"
-
     )
-
-
     plt.plot(
-
         hist_df["epoch"],
-
         hist_df["val_loss"],
-
         marker="o",
-
         linewidth=2.5,
-
         markersize=6,
-
         color="#F58518",
-
         label="Validation Loss"
-
     )
-
-
-    plt.xlabel(
-
-        "Epoch",
-
-        fontsize=12
-
-    )
-
-
-    plt.ylabel(
-
-        "Loss",
-
-        fontsize=12
-
-    )
-
-
-    plt.title(
-
-        "SeMalBERT — Training and Validation Loss",
-
-        fontsize=14,
-
-        fontweight="bold"
-
-    )
-
-
-    plt.legend(
-
-        fontsize=10
-
-    )
-
-
-    plt.grid(
-
-        True,
-
-        alpha=0.25
-
-    )
-
-
-    plt.xticks(
-
-        hist_df["epoch"]
-
-    )
-
-
+    plt.xlabel("Epoch", fontsize=12)
+    plt.ylabel("Loss", fontsize=12)
+    plt.title("SeMalBERT — Training and Validation Loss", fontsize=14, fontweight="bold")
+    plt.legend(fontsize=10)
+    plt.grid(True, alpha=0.25)
+    plt.xticks(hist_df["epoch"])
     plt.tight_layout()
-
-
-    plt.savefig(
-
-        os.path.join(
-
-            HISTORY_DIR,
-
-            f"loss_{RUN_ID}.png"
-
-        ),
-
-        dpi=180,
-
-        bbox_inches="tight"
-
-    )
-
-
-    plt.savefig(
-
-        os.path.join(
-
-            HISTORY_DIR,
-
-            "latest_loss.png"
-
-        ),
-
-        dpi=180,
-
-        bbox_inches="tight"
-
-    )
-
-
+    plt.savefig(os.path.join(HISTORY_DIR, f"loss_{RUN_ID}.png"), dpi=180, bbox_inches="tight")
+    plt.savefig(os.path.join(HISTORY_DIR, "latest_loss.png"), dpi=180, bbox_inches="tight")
     plt.show()
-
-
     plt.close()
-
 
 # ============================================================
 # PLOT 2 — TRAIN / VALIDATION ACCURACY
 # ============================================================
-
 if hist_df is not None:
-
-
-    plt.figure(
-
-        figsize=(9, 5.5),
-
-        facecolor="white"
-
-    )
-
-
+    plt.figure(figsize=(9, 5.5), facecolor="white")
     plt.plot(
-
         hist_df["epoch"],
-
         hist_df["train_accuracy"],
-
         marker="o",
-
         linewidth=2.5,
-
         markersize=6,
-
         color="#59A14F",
-
         label="Train Accuracy"
-
     )
-
-
     plt.plot(
-
         hist_df["epoch"],
-
         hist_df["val_accuracy"],
-
         marker="o",
-
         linewidth=2.5,
-
         markersize=6,
-
         color="#E15759",
-
         label="Validation Accuracy"
-
     )
-
-
-    plt.xlabel(
-
-        "Epoch",
-
-        fontsize=12
-
-    )
-
-
-    plt.ylabel(
-
-        "Accuracy",
-
-        fontsize=12
-
-    )
-
-
-    plt.title(
-
-        "SeMalBERT — Training and Validation Accuracy",
-
-        fontsize=14,
-
-        fontweight="bold"
-
-    )
-
-
-    plt.legend(
-
-        fontsize=10
-
-    )
-
-
-    plt.grid(
-
-        True,
-
-        alpha=0.25
-
-    )
-
-
-    plt.ylim(
-
-        0.0,
-
-        1.0
-
-    )
-
-
-    plt.xticks(
-
-        hist_df["epoch"]
-
-    )
-
-
+    plt.xlabel("Epoch", fontsize=12)
+    plt.ylabel("Accuracy", fontsize=12)
+    plt.title("SeMalBERT — Training and Validation Accuracy", fontsize=14, fontweight="bold")
+    plt.legend(fontsize=10)
+    plt.grid(True, alpha=0.25)
+    plt.ylim(0.0, 1.0)
+    plt.xticks(hist_df["epoch"])
     plt.tight_layout()
-
-
-    plt.savefig(
-
-        os.path.join(
-
-            HISTORY_DIR,
-
-            f"accuracy_{RUN_ID}.png"
-
-        ),
-
-        dpi=180,
-
-        bbox_inches="tight"
-
-    )
-
-
-    plt.savefig(
-
-        os.path.join(
-
-            HISTORY_DIR,
-
-            "latest_accuracy.png"
-
-        ),
-
-        dpi=180,
-
-        bbox_inches="tight"
-
-    )
-
-
+    plt.savefig(os.path.join(HISTORY_DIR, f"accuracy_{RUN_ID}.png"), dpi=180, bbox_inches="tight")
+    plt.savefig(os.path.join(HISTORY_DIR, "latest_accuracy.png"), dpi=180, bbox_inches="tight")
     plt.show()
-
-
     plt.close()
-
 
 # ============================================================
 # PLOT 3 — CONFUSION MATRIX
 # ============================================================
-
-plt.figure(
-
-    figsize=(7, 6),
-
-    facecolor="white"
-
-)
-
-
+plt.figure(figsize=(7, 6), facecolor="white")
 sns.heatmap(
-
     cm,
-
     annot=True,
-
     fmt="d",
-
     cmap="Blues",
-
     cbar=True,
-
     linewidths=2,
-
     linecolor="white",
-
     square=True,
-
-    xticklabels=[
-
-        "Benign",
-
-        "Malware"
-
-    ],
-
-    yticklabels=[
-
-        "Benign",
-
-        "Malware"
-
-    ],
-
-    annot_kws={
-
-        "fontsize": 16,
-
-        "fontweight": "bold"
-
-    }
-
+    xticklabels=["Benign", "Malware"],
+    yticklabels=["Benign", "Malware"],
+    annot_kws={"fontsize": 16, "fontweight": "bold"}
 )
 
-
-plt.xlabel(
-
-    "Predicted",
-
-    fontsize=12,
-
-    fontweight="bold"
-
-)
-
-
-plt.ylabel(
-
-    "Actual",
-
-    fontsize=12,
-
-    fontweight="bold"
-
-)
-
-
-plt.title(
-
-    "SeMalBERT — Confusion Matrix",
-
-    fontsize=14,
-
-    fontweight="bold"
-
-)
-
-
+plt.xlabel("Predicted", fontsize=12, fontweight="bold")
+plt.ylabel("Actual", fontsize=12, fontweight="bold")
+plt.title("SeMalBERT — Confusion Matrix", fontsize=14, fontweight="bold")
 plt.tight_layout()
-
-
-cm_image = os.path.join(
-
-    RESULT_DIR,
-
-    f"confusion_matrix_{RUN_ID}.png"
-
-)
-
-
-plt.savefig(
-
-    cm_image,
-
-    dpi=180,
-
-    bbox_inches="tight"
-
-)
-
-
-plt.savefig(
-
-    os.path.join(
-
-        RESULT_DIR,
-
-        "latest_confusion_matrix.png"
-
-    ),
-
-    dpi=180,
-
-    bbox_inches="tight"
-
-)
-
-
+cm_image = os.path.join(RESULT_DIR, f"confusion_matrix_{RUN_ID}.png")
+plt.savefig(cm_image, dpi=180, bbox_inches="tight")
+plt.savefig(os.path.join(RESULT_DIR, "latest_confusion_matrix.png"), dpi=180, bbox_inches="tight")
 plt.show()
-
-
 plt.close()
-
 
 # ============================================================
 # SAVE CONFUSION MATRIX CSV
 # ============================================================
+cm_df = pd.DataFrame(cm, index=["Benign", "Malware"], columns=["Benign", "Malware"])
+cm_df.to_csv(os.path.join(RESULT_DIR, f"confusion_matrix_{RUN_ID}.csv"))
 
-cm_df = pd.DataFrame(
-
-    cm,
-
-    index=[
-
-        "Benign",
-
-        "Malware"
-
-    ],
-
-    columns=[
-
-        "Benign",
-
-        "Malware"
-
-    ]
-
-)
-
-
-cm_df.to_csv(
-
-    os.path.join(
-
-        RESULT_DIR,
-
-        f"confusion_matrix_{RUN_ID}.csv"
-
-    )
-
-)
 # ============================================================
 # SAVE RESULT JSON
 # ============================================================
-
 result = {
-
-    "run_id":
-
-        RUN_ID,
-
-    "threshold":
-
-        float(
-
-            best_threshold
-
-        ),
-
-    "target_precision":
-
-        float(
-
-            TARGET_PRECISION
-
-        ),
-
-    "validation_precision":
-
-        validation_precision,
-
-    "validation_recall":
-
-        validation_recall,
-
-    "validation_f1":
-
-        validation_f1,
-
-    "accuracy":
-
-        float(
-
-            accuracy
-
-        ),
-
-    "precision":
-
-        float(
-
-            precision
-
-        ),
-
-    "recall":
-
-        float(
-
-            recall
-
-        ),
-
-    "f1":
-
-        float(
-
-            f1
-
-        ),
-
-    "true_negative_benign":
-
-        tn,
-
-    "false_positive_benign":
-
-        fp,
-
-    "false_negative_malware":
-
-        fn,
-
-    "true_positive_malware":
-
-        tp,
-
-    "confusion_matrix":
-
-        cm.tolist(),
-
-    "checkpoint_epoch":
-
-        int(
-
-            checkpoint.get(
-
-                "epoch",
-
-                -1
-
-            )
-
-        ),
-
-    "checkpoint_val_recall":
-
-        float(
-
-            checkpoint.get(
-
-                "val_recall",
-
-                -1
-
-            )
-
-        ),
-
-    "checkpoint_val_precision":
-
-        float(
-
-            checkpoint.get(
-
-                "val_precision",
-
-                -1
-
-            )
-
-        ),
-
-    "checkpoint_val_f1":
-
-        float(
-
-            checkpoint.get(
-
-                "val_f1",
-
-                -1
-
-            )
-
-        ),
-
-    "train_size":
-
-        int(
-
-            len(train_df)
-
-        ),
-
-    "validation_size":
-
-        int(
-
-            len(val_df)
-
-        ),
-
-    "test_size":
-
-        int(
-
-            len(test_df)
-
-        ),
-
-    "malware_class_weight":
-
-        float(
-
-            MALWARE_CLASS_WEIGHT
-
-        ),
-
-    "model_config":
-
-        MODEL_CONFIG
-
+    "run_id": RUN_ID,
+    "threshold": float(best_threshold),
+    "target_precision": float(TARGET_PRECISION),
+    "validation_precision": validation_precision,
+    "validation_recall": validation_recall,
+    "validation_f1": validation_f1,
+    "accuracy": float(accuracy),
+    "precision": float(precision),
+    "recall": float(recall),
+    "f1": float(f1),
+    "true_negative_benign": tn,
+    "false_positive_benign": fp,
+    "false_negative_malware": fn,
+    "true_positive_malware": tp,
+    "confusion_matrix": cm.tolist(),
+    "checkpoint_epoch": int(checkpoint.get("epoch", -1)),
+    "checkpoint_val_recall": float(checkpoint.get("val_recall", -1)),
+    "checkpoint_val_precision": float(checkpoint.get("val_precision", -1)),
+    "checkpoint_val_f1": float(checkpoint.get("val_f1", -1)),
+    "train_size": int(len(train_df)),
+    "validation_size": int(len(val_df)),
+    "test_size": int(len(test_df)),
+    "malware_class_weight": float(MALWARE_CLASS_WEIGHT),
+    "model_config": MODEL_CONFIG
 }
 
-
-result_path = os.path.join(
-
-    RESULT_DIR,
-
-    f"result_{RUN_ID}.json"
-
-)
-
-
-with open(
-
-    result_path,
-
-    "w",
-
-    encoding="utf-8"
-
-) as f:
-
-
-    json.dump(
-
-        result,
-
-        f,
-
-        indent=2,
-
-        ensure_ascii=False
-
-    )
-
+result_path = os.path.join(RESULT_DIR, f"result_{RUN_ID}.json")
+with open(result_path, "w", encoding="utf-8") as f:
+    json.dump(result, f, indent=2, ensure_ascii=False)
 
 # ============================================================
 # SAVE CLASSIFICATION REPORT
 # ============================================================
-
-report_path = os.path.join(
-
-    RESULT_DIR,
-
-    f"classification_report_{RUN_ID}.json"
-
-)
-
-
-with open(
-
-    report_path,
-
-    "w",
-
-    encoding="utf-8"
-
-) as f:
-
-
-    json.dump(
-
-        report,
-
-        f,
-
-        indent=2,
-
-        ensure_ascii=False
-
-    )
-
+report_path = os.path.join(RESULT_DIR, f"classification_report_{RUN_ID}.json")
+with open(report_path, "w", encoding="utf-8") as f:
+    json.dump(report, f, indent=2, ensure_ascii=False)
 
 # ============================================================
 # SAVE THRESHOLD
 # ============================================================
-
-threshold_path = os.path.join(
-
-    RESULT_DIR,
-
-    f"threshold_{RUN_ID}.json"
-
-)
-
-
-with open(
-
-    threshold_path,
-
-    "w",
-
-    encoding="utf-8"
-
-) as f:
-
-
+threshold_path = os.path.join(RESULT_DIR, f"threshold_{RUN_ID}.json")
+with open(threshold_path, "w", encoding="utf-8") as f:
     json.dump(
-
         {
-
-            "run_id":
-
-                RUN_ID,
-
-            "threshold":
-
-                float(
-
-                    best_threshold
-
-                ),
-
-            "target_precision":
-
-                float(
-
-                    TARGET_PRECISION
-
-                ),
-
-            "validation_precision":
-
-                validation_precision,
-
-            "validation_recall":
-
-                validation_recall,
-
-            "validation_f1":
-
-                validation_f1
-
+            "run_id": RUN_ID,
+            "threshold": float(best_threshold),
+            "target_precision": float(TARGET_PRECISION),
+            "validation_precision": validation_precision,
+            "validation_recall": validation_recall,
+            "validation_f1": validation_f1
         },
-
         f,
-
         indent=2,
-
         ensure_ascii=False
-
     )
-
 
 # ============================================================
 # RUN HISTORY
 # ============================================================
-
-run_row = pd.DataFrame([{
-
-    "run_id":
-
-        RUN_ID,
-
-    "threshold":
-
-        best_threshold,
-
-    "accuracy":
-
-        accuracy,
-
-    "precision":
-
-        precision,
-
-    "recall":
-
-        recall,
-
-    "f1":
-
-        f1,
-
-    "malware_true_positive":
-
-        tp,
-
-    "malware_false_negative":
-
-        fn,
-
-    "benign_false_positive":
-
-        fp,
-
-    "benign_true_negative":
-
-        tn,
-
-    "train_size":
-
-        len(train_df),
-
-    "validation_size":
-
-        len(val_df),
-
-    "test_size":
-
-        len(test_df),
-
-    "best_epoch":
-
-        checkpoint.get(
-
-            "epoch",
-
-            -1
-
-        ),
-
-    "best_val_recall":
-
-        checkpoint.get(
-
-            "val_recall",
-
-            -1
-
-        ),
-
-    "best_val_precision":
-
-        checkpoint.get(
-
-            "val_precision",
-
-            -1
-
-        ),
-
-    "best_val_f1":
-
-        checkpoint.get(
-
-            "val_f1",
-
-            -1
-
-        ),
-
-    "malware_class_weight":
-
-        MALWARE_CLASS_WEIGHT
-
-}])
-
-
-if os.path.exists(
-
-    RUNS_PATH
-
-):
-
-
-    old_runs = pd.read_csv(
-
-        RUNS_PATH
-
-    )
-
-
-    runs_df = pd.concat(
-
-        [
-
-            old_runs,
-
-            run_row
-
-        ],
-
-        ignore_index=True
-
-    )
-
-
-else:
-
-
-    runs_df = run_row
-
-
-runs_df.to_csv(
-
-    RUNS_PATH,
-
-    index=False
-
+run_row = pd.DataFrame(
+    [
+        {
+            "run_id": RUN_ID,
+            "threshold": best_threshold,
+            "accuracy": accuracy,
+            "precision": precision,
+            "recall": recall,
+            "f1": f1,
+            "malware_true_positive": tp,
+            "malware_false_negative": fn,
+            "benign_false_positive": fp,
+            "benign_true_negative": tn,
+            "train_size": len(train_df),
+            "validation_size": len(val_df),
+            "test_size": len(test_df),
+            "best_epoch": checkpoint.get("epoch", -1),
+            "best_val_recall": checkpoint.get("val_recall", -1),
+            "best_val_precision": checkpoint.get("val_precision", -1),
+            "best_val_f1": checkpoint.get("val_f1", -1),
+            "malware_class_weight": MALWARE_CLASS_WEIGHT
+        }
+    ]
 )
 
+if os.path.exists(RUNS_PATH):
+    old_runs = pd.read_csv(RUNS_PATH)
+    runs_df = pd.concat([old_runs, run_row], ignore_index=True)
+else:
+    runs_df = run_row
+
+runs_df.to_csv(RUNS_PATH, index=False)
 
 # ============================================================
 # FINAL
 # ============================================================
-
-print("\n" + "=" * 80)
-
-print(
-
-    "✅ CELL 6 COMPLETE"
-
+log_info(
+    "eval",
+    "Evaluation artifacts exported",
+    loss_plot=os.path.join(HISTORY_DIR, "latest_loss.png"),
+    accuracy_plot=os.path.join(HISTORY_DIR, "latest_accuracy.png"),
+    confusion_matrix_plot=os.path.join(RESULT_DIR, "latest_confusion_matrix.png"),
+    result_json=result_path,
+    runs_csv=RUNS_PATH
 )
-
-print("=" * 80)
-
-print(
-
-    "Loss:",
-
-    os.path.join(
-
-        HISTORY_DIR,
-
-        "latest_loss.png"
-
-    )
-
-)
-
-print(
-
-    "Accuracy:",
-
-    os.path.join(
-
-        HISTORY_DIR,
-
-        "latest_accuracy.png"
-
-    )
-
-)
-
-print(
-
-    "Confusion Matrix:",
-
-    os.path.join(
-
-        RESULT_DIR,
-
-        "latest_confusion_matrix.png"
-
-    )
-
-)
-
-print(
-
-    "Result:",
-
-    result_path
-
-)
-
-print("=" * 80)
-
-
 gc.collect()
-
-
 if torch.cuda.is_available():
-
     torch.cuda.empty_cache()
+
 
 # ============================================================
 # CELL 7 — WEB DEMO
@@ -6831,1860 +1809,705 @@ if torch.cuda.is_available():
 # BENIGN / MALWARE
 #
 # ============================================================
-
-
 # ============================================================
 # 0. IMPORT
 # ============================================================
-
 import os
+import sys
 import hashlib
 import base64
-
+import logging
 import torch
 import gradio as gr
-
 from transformers import AutoTokenizer
-
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+if "log_info" not in globals():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)-8s | %(name)-18s | run_id=demo | %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S%z",
+        stream=sys.stdout,
+        force=True
+    )
 
-print("=" * 80)
-print("🚀 WEB DEMO — SEMALBERT + AES-256-GCM")
-print("=" * 80)
+    def _emit_fallback(stage, level, message, exc_info=False, **fields):
+        kv = " ".join(f"{k}={v}" for k, v in fields.items())
+        text = f"{message} | {kv}" if kv else message
+        logging.getLogger(f"semalbert.{stage}").log(level, text, exc_info=exc_info)
+
+    def log_info(stage, message, **fields):
+        _emit_fallback(stage, logging.INFO, message, **fields)
+
+    def log_warn(stage, message, **fields):
+        _emit_fallback(stage, logging.WARNING, message, **fields)
+
+    def log_error(stage, message, exc_info=False, **fields):
+        _emit_fallback(stage, logging.ERROR, message, exc_info=exc_info, **fields)
+
+log_info("demo", "Initializing web demo service", component="SeMalBERT+AES-256-GCM")
 
 # ============================================================
 # KHÔI PHỤC AES KEY PATH
 # ============================================================
-
-import os
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
 # Nếu biến đã tồn tại thì giữ nguyên
 if "AES_KEY_PATH" not in globals():
-
     # Trường hợp PROJECT_DIR còn trong RAM
     if "PROJECT_DIR" in globals():
-
-        AES_KEY_PATH = os.path.join(
-            PROJECT_DIR,
-            "aes",
-            "aes256.key"
-        )
-
+        AES_KEY_PATH = os.path.join(PROJECT_DIR, "aes", "aes256.key")
     else:
-
         # Đường dẫn cố định trên Google Drive
-        AES_KEY_PATH = (
-            "/content/drive/MyDrive/"
-            "SeMalBERT_EMBER2024/"
-            "aes/"
-            "aes256.key"
-        )
-
+        AES_KEY_PATH = "/content/drive/MyDrive/SeMalBERT_EMBER2024/aes/aes256.key"
 
 # Tạo thư mục nếu chưa có
-os.makedirs(
-    os.path.dirname(AES_KEY_PATH),
-    exist_ok=True
-)
-
+os.makedirs(os.path.dirname(AES_KEY_PATH), exist_ok=True)
 
 # ============================================================
 # TỰ TẠO AES KEY NẾU CHƯA CÓ
 # ============================================================
+if not os.path.exists(AES_KEY_PATH):
+    log_info("security", "AES-256 key missing; generating new key", key_bits=256, key_path=AES_KEY_PATH)
+    aes_key = AESGCM.generate_key(bit_length=256)
+    with open(AES_KEY_PATH, "wb") as f:
+        f.write(aes_key)
 
-if not os.path.exists(
-    AES_KEY_PATH
-):
-
-    print(
-        "🔑 Chưa có AES key → tạo AES-256 key mới..."
-    )
-
-    aes_key = AESGCM.generate_key(
-        bit_length=256
-    )
-
-    with open(
-        AES_KEY_PATH,
-        "wb"
-    ) as f:
-
-        f.write(
-            aes_key
-        )
-
-    print(
-        "✅ AES-256 key đã được tạo."
-    )
-
+    log_info("security", "AES-256 key generated and persisted", key_bits=256, key_path=AES_KEY_PATH)
 else:
+    log_info("security", "AES-256 key located", key_path=AES_KEY_PATH)
 
-    print(
-        "✅ AES-256 key đã tồn tại."
-    )
-
-
-print(
-    "AES_KEY_PATH:"
-)
-
-print(
-    AES_KEY_PATH
-)
 # ============================================================
 # 1. CHECK VARIABLES
 # ============================================================
-
 required_globals = [
-
     "BEST_MODEL_PATH",
-
     "AES_KEY_PATH",
-
     "DEVICE",
-
     "model",
-
     "test_df",
-
     "MAX_LENGTH",
-
     "MODEL_NAME"
-
 ]
 
-
-missing_globals = [
-
-    name
-
-    for name in required_globals
-
-    if name not in globals()
-
-]
-
-
+missing_globals = [name for name in required_globals if name not in globals()]
 if missing_globals:
-
+    log_error("demo", "Missing required runtime globals", missing=",".join(missing_globals))
     raise RuntimeError(
-
-        "❌ Thiếu biến:\n"
-        +
-        "\n".join(
-            f"- {x}"
-            for x in missing_globals
-        )
-        +
-        "\n\nHãy chạy Cell 1 → Cell 6 trước."
-
+        "Thiếu biến:\n"
+        + "\n".join(f"- {x}" for x in missing_globals)
+        + "\n\nHãy chạy Cell 1 → Cell 6 trước."
     )
-
 
 # ============================================================
 # 2. LOAD TOKENIZER
 # ============================================================
-
-print(
-    "\n📚 Loading BERT tokenizer..."
-)
-
-
 if "tokenizer" not in globals():
+    log_info("demo", "Loading BERT tokenizer", model=MODEL_NAME)
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
 
-    tokenizer = AutoTokenizer.from_pretrained(
-
-        MODEL_NAME
-
-    )
-
-
-print(
-    "✅ Tokenizer: OK"
-)
-
+log_info("demo", "Tokenizer ready", model=MODEL_NAME)
 
 # ============================================================
 # 3. LOAD MODEL
 # ============================================================
-
-if not os.path.exists(
-
-    BEST_MODEL_PATH
-
-):
-
+if not os.path.exists(BEST_MODEL_PATH):
+    log_error("demo", "Model checkpoint not found", path=BEST_MODEL_PATH)
     raise FileNotFoundError(
-
-        "❌ Không tìm thấy model:\n"
-        +
-        BEST_MODEL_PATH
-        +
-        "\n\nHãy train model trước."
-
+        "Không tìm thấy model:\n"
+        + BEST_MODEL_PATH
+        + "\n\nHãy train model trước."
     )
 
-
-print(
-    "\n📥 Loading SeMalBERT..."
-)
-
-
+log_info("demo", "Loading SeMalBERT checkpoint", path=BEST_MODEL_PATH, device=DEVICE)
 try:
-
-    checkpoint = torch.load(
-
-        BEST_MODEL_PATH,
-
-        map_location=DEVICE,
-
-        weights_only=False
-
-    )
-
+    checkpoint = torch.load(BEST_MODEL_PATH, map_location=DEVICE, weights_only=False)
 except TypeError:
+    checkpoint = torch.load(BEST_MODEL_PATH, map_location=DEVICE)
 
-    checkpoint = torch.load(
-
-        BEST_MODEL_PATH,
-
-        map_location=DEVICE
-
-    )
-
-
-if (
-
-    isinstance(
-        checkpoint,
-        dict
-    )
-
-    and
-
-    "state_dict" in checkpoint
-
-):
-
-    model.load_state_dict(
-
-        checkpoint[
-            "state_dict"
-        ]
-
-    )
-
+if isinstance(checkpoint, dict) and "state_dict" in checkpoint:
+    model.load_state_dict(checkpoint["state_dict"])
 else:
+    model.load_state_dict(checkpoint)
 
-    model.load_state_dict(
-        checkpoint
-    )
-
-
-model.to(
-    DEVICE
-)
-
+model.to(DEVICE)
 model.eval()
-
-
-print(
-    "✅ SeMalBERT: OK"
-)
-
+log_info("demo", "SeMalBERT model ready for inference", device=DEVICE)
 
 # ============================================================
 # 4. LOAD AES-256 KEY
 # ============================================================
-
-print(
-    "\n🔐 Loading AES-256 key..."
-)
-
-
-if not os.path.exists(
-
-    AES_KEY_PATH
-
-):
-
+if not os.path.exists(AES_KEY_PATH):
+    log_error("security", "AES-256 key file not found", key_path=AES_KEY_PATH)
     raise FileNotFoundError(
-
-        "❌ Không tìm thấy AES key:\n"
-        +
-        AES_KEY_PATH
-
-        +
-        "\n\nHãy chạy Cell 2 trước."
-
+        "Không tìm thấy AES key:\n"
+        + AES_KEY_PATH
+        + "\n\nHãy chạy Cell 2 trước."
     )
 
-
-with open(
-
-    AES_KEY_PATH,
-
-    "rb"
-
-) as f:
-
+with open(AES_KEY_PATH, "rb") as f:
     aes_key = f.read()
 
-
 if len(aes_key) != 32:
+    log_error("security", "Invalid AES key length", actual_bytes=len(aes_key), expected_bytes=32)
+    raise ValueError("AES-256 key phải có 32 bytes.")
 
-    raise ValueError(
-
-        "❌ AES-256 key phải có 32 bytes."
-
-    )
-
-
-aes = AESGCM(
-    aes_key
-)
-
-
-print(
-    "✅ AES-256 key: OK"
-)
-
+aes = AESGCM(aes_key)
+log_info("security", "AES-256-GCM cipher initialized", key_bits=256)
 
 # ============================================================
 # 5. CHECK TEST DATA
 # ============================================================
-
 if len(test_df) == 0:
+    log_error("demo", "Test dataset is empty")
+    raise ValueError("Test Set không có dữ liệu.")
 
-    raise ValueError(
-
-        "❌ Test Set không có dữ liệu."
-
-    )
-
-
-required_columns = [
-
-    "api_sequence",
-
-    "malware"
-
-]
-
-
-missing_columns = [
-
-    x
-
-    for x in required_columns
-
-    if x not in test_df.columns
-
-]
-
-
+required_columns = ["api_sequence", "malware"]
+missing_columns = [x for x in required_columns if x not in test_df.columns]
 if missing_columns:
+    log_error("demo", "Test dataset missing required columns", missing=",".join(missing_columns))
+    raise ValueError("test_df thiếu:\n" + "\n".join(missing_columns))
 
-    raise ValueError(
-
-        "❌ test_df thiếu:\n"
-        +
-        "\n".join(
-            missing_columns
-        )
-
-    )
-
-
-print(
-    "\n✅ Test Set:",
-    len(test_df),
-    "mẫu"
-)
-
+log_info("demo", "Test dataset validated", rows=len(test_df))
 
 # ============================================================
 # 6. DATA LEAKAGE — SHA256
 # ============================================================
-
 if (
-
     "train_df" in globals()
-
-    and
-
-    "val_df" in globals()
-
-    and
-
-    "sha256" in train_df.columns
-
-    and
-
-    "sha256" in val_df.columns
-
-    and
-
-    "sha256" in test_df.columns
-
+    and "val_df" in globals()
+    and "sha256" in train_df.columns
+    and "sha256" in val_df.columns
+    and "sha256" in test_df.columns
 ):
-
-
-    train_sha = set(
-
-        train_df[
-            "sha256"
-        ]
-        .astype(str)
-
+    train_sha = set(train_df["sha256"].astype(str))
+    val_sha = set(val_df["sha256"].astype(str))
+    test_sha = set(test_df["sha256"].astype(str))
+    train_val_overlap = train_sha & val_sha
+    train_test_overlap = train_sha & test_sha
+    val_test_overlap = val_sha & test_sha
+    log_info(
+        "security",
+        "SHA-256 split leakage audit completed",
+        train_val_overlap=len(train_val_overlap),
+        train_test_overlap=len(train_test_overlap),
+        val_test_overlap=len(val_test_overlap)
     )
-
-
-    val_sha = set(
-
-        val_df[
-            "sha256"
-        ]
-        .astype(str)
-
-    )
-
-
-    test_sha = set(
-
-        test_df[
-            "sha256"
-        ]
-        .astype(str)
-
-    )
-
-
-    train_val_overlap = (
-        train_sha &
-        val_sha
-    )
-
-
-    train_test_overlap = (
-        train_sha &
-        test_sha
-    )
-
-
-    val_test_overlap = (
-        val_sha &
-        test_sha
-    )
-
-
-    print(
-        "\n" + "-" * 70
-    )
-
-    print(
-        "🔐 SHA-256 LEAKAGE CHECK"
-    )
-
-    print(
-        "-" * 70
-    )
-
-    print(
-        "Train ∩ Validation:",
-        len(train_val_overlap)
-    )
-
-    print(
-        "Train ∩ Test:",
-        len(train_test_overlap)
-    )
-
-    print(
-        "Validation ∩ Test:",
-        len(val_test_overlap)
-    )
-
-
-    if (
-
-        train_val_overlap
-        or
-        train_test_overlap
-        or
-        val_test_overlap
-
-    ):
-
-        raise RuntimeError(
-            "❌ Phát hiện trùng SHA-256."
+    if train_val_overlap or train_test_overlap or val_test_overlap:
+        log_error(
+            "security",
+            "Data leakage detected across dataset splits",
+            train_val_overlap=len(train_val_overlap),
+            train_test_overlap=len(train_test_overlap),
+            val_test_overlap=len(val_test_overlap)
         )
-
-
-    print(
-        "✅ Test Set độc lập."
-    )
-
+        raise RuntimeError("Phát hiện trùng SHA-256.")
 
 # ============================================================
 # 7. RANDOM TEST SAMPLES
 # ============================================================
-
-unique_test_df = (
-
-    test_df
-
-    .drop_duplicates(
-        subset=["sha256"]
-        if "sha256" in test_df.columns
-        else ["api_sequence"]
-    )
-
-    .reset_index(
-        drop=True
-    )
-
-)
-
-
-DEMO_COUNT = min(
-
-    30,
-
-    len(unique_test_df)
-
-)
-
-
+unique_test_df = test_df.drop_duplicates(
+    subset=["sha256"] if "sha256" in test_df.columns else ["api_sequence"]
+).reset_index(drop=True)
+DEMO_COUNT = min(30, len(unique_test_df))
 if DEMO_COUNT == 0:
+    log_error("demo", "No unique samples available for demo")
+    raise RuntimeError("Không có mẫu để demo.")
 
-    raise RuntimeError(
-
-        "❌ Không có mẫu để demo."
-
-    )
-
-
-demo_df = (
-
-    unique_test_df
-
-    .sample(
-
-        n=DEMO_COUNT,
-
-        random_state=None
-
-    )
-
-    .reset_index(
-        drop=True
-    )
-
-)
-
-
-SAMPLE_NAMES = [
-
-    f"Mẫu kiểm tra {i + 1:02d}"
-
-    for i in range(DEMO_COUNT)
-
-]
-
-
-print(
-    f"\n🎲 Đã random {DEMO_COUNT} mẫu."
-)
-
+demo_df = unique_test_df.sample(n=DEMO_COUNT, random_state=None).reset_index(drop=True)
+SAMPLE_NAMES = [f"Mẫu kiểm tra {i + 1:02d}" for i in range(DEMO_COUNT)]
+log_info("demo", "Sampled demo test set", sample_count=DEMO_COUNT, unique_pool=len(unique_test_df))
 
 # ============================================================
 # 8. TOKENIZE API SEQUENCE
 # ============================================================
-
-def encode_demo_sequence(
-
-    sequence
-
-):
-
-
-    sequence = str(
-        sequence
-    )
-
-
+def encode_demo_sequence(sequence):
+    sequence = str(sequence)
     encoded = tokenizer(
-
         sequence,
-
         truncation=True,
-
         max_length=MAX_LENGTH,
-
         padding="max_length",
-
         return_tensors="pt"
-
     )
-
-
-    input_ids = encoded[
-        "input_ids"
-    ].to(
-        DEVICE
-    )
-
-
-    attention_mask = encoded[
-        "attention_mask"
-    ].to(
-        DEVICE
-    )
-
-
-    return (
-
-        input_ids,
-
-        attention_mask
-
-    )
-
+    input_ids = encoded["input_ids"].to(DEVICE)
+    attention_mask = encoded["attention_mask"].to(DEVICE)
+    return (input_ids, attention_mask)
 
 # ============================================================
 # 9. SEMALBERT PREDICTION
 # ============================================================
-
 @torch.no_grad()
-
-def predict_semalbert(
-
-    sequence
-
-):
-
-
-    input_ids, attention_mask = (
-
-        encode_demo_sequence(
-            sequence
-        )
-
-    )
-
-
-    outputs = model(
-
-        input_ids=input_ids,
-
-        attention_mask=attention_mask
-
-    )
-
-
-    probabilities = torch.softmax(
-
-        outputs,
-
-        dim=1
-
-    )[0]
-
-
-    benign_probability = (
-
-        probabilities[0].item()
-        *
-        100
-
-    )
-
-
-    malware_probability = (
-
-        probabilities[1].item()
-        *
-        100
-
-    )
-
-
+def predict_semalbert(sequence):
+    input_ids, attention_mask = encode_demo_sequence(sequence)
+    outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+    probabilities = torch.softmax(outputs, dim=1)[0]
+    benign_probability = probabilities[0].item() * 100
+    malware_probability = probabilities[1].item() * 100
     if malware_probability >= benign_probability:
-
         prediction = 1
-
         confidence = malware_probability
-
     else:
-
         prediction = 0
-
         confidence = benign_probability
 
-
-    return (
-
-        prediction,
-
-        confidence,
-
-        benign_probability,
-
-        malware_probability
-
-    )
-
+    return (prediction, confidence, benign_probability, malware_probability)
 
 # ============================================================
 # 10. AES-256-GCM ENCRYPT
 # ============================================================
-
-def aes_encrypt_text(
-
-    text
-
-):
-
-
-    text = str(
-        text
-    )
-
-
+def aes_encrypt_text(text):
+    text = str(text)
     if not text:
+        raise ValueError("Không có dữ liệu để mã hóa.")
 
-        raise ValueError(
-
-            "Không có dữ liệu để mã hóa."
-
-        )
-
-
-    plaintext = text.encode(
-        "utf-8"
-    )
-
+    plaintext = text.encode("utf-8")
 
     # --------------------------------------------------------
     # SHA-256
     # --------------------------------------------------------
-
-    sha256 = hashlib.sha256(
-
-        plaintext
-
-    ).hexdigest()
-
+    sha256 = hashlib.sha256(plaintext).hexdigest()
 
     # --------------------------------------------------------
     # NONCE
     # --------------------------------------------------------
-
-    nonce = os.urandom(
-        12
-    )
-
+    nonce = os.urandom(12)
 
     # --------------------------------------------------------
     # AES-GCM
     # --------------------------------------------------------
-
-    encrypted = aes.encrypt(
-
-        nonce,
-
-        plaintext,
-
-        None
-
-    )
-
-
-    ciphertext = encrypted[
-        :-16
-    ]
-
-
-    authentication_tag = encrypted[
-        -16:
-    ]
-
+    encrypted = aes.encrypt(nonce, plaintext, None)
+    ciphertext = encrypted[:-16]
+    authentication_tag = encrypted[-16:]
 
     # --------------------------------------------------------
     # Payload truyền qua mạng
     #
     # Nonce + Ciphertext + Tag
     # --------------------------------------------------------
-
-    payload = (
-
-        nonce
-
-        +
-
-        encrypted
-
-    )
-
-
+    payload = nonce + encrypted
     return {
-
-        "payload_hex":
-            payload.hex(),
-
-        "nonce_hex":
-            nonce.hex(),
-
-        "ciphertext_hex":
-            ciphertext.hex(),
-
-        "tag_hex":
-            authentication_tag.hex(),
-
-        "sha256":
-            sha256
-
+        "payload_hex": payload.hex(),
+        "nonce_hex": nonce.hex(),
+        "ciphertext_hex": ciphertext.hex(),
+        "tag_hex": authentication_tag.hex(),
+        "sha256": sha256
     }
-
 
 # ============================================================
 # 11. AES-256-GCM DECRYPT SERVER
 # ============================================================
-
-def aes_decrypt_server(
-
-    payload_hex
-
-):
-
-
+def aes_decrypt_server(payload_hex):
     if not payload_hex:
-
-        raise ValueError(
-
-            "Không có ciphertext."
-
-        )
-
+        raise ValueError("Không có ciphertext.")
 
     try:
-
-        payload = bytes.fromhex(
-
-            payload_hex
-
-        )
-
+        payload = bytes.fromhex(payload_hex)
     except ValueError:
-
-        raise ValueError(
-
-            "Ciphertext phải ở dạng HEX."
-
-        )
-
+        raise ValueError("Ciphertext phải ở dạng HEX.")
 
     # --------------------------------------------------------
     # 12 byte nonce
     # + ciphertext
     # + 16 byte tag
     # --------------------------------------------------------
-
     if len(payload) <= 28:
+        raise ValueError("Payload AES-GCM không hợp lệ.")
 
-        raise ValueError(
-
-            "Payload AES-GCM không hợp lệ."
-
-        )
-
-
-    nonce = payload[
-        :12
-    ]
-
-
-    ciphertext_with_tag = payload[
-        12:
-    ]
-
+    nonce = payload[:12]
+    ciphertext_with_tag = payload[12:]
 
     # --------------------------------------------------------
     # AES-GCM tự kiểm tra Authentication Tag
     # --------------------------------------------------------
-
-    plaintext = aes.decrypt(
-
-        nonce,
-
-        ciphertext_with_tag,
-
-        None
-
-    )
-
-
-    recovered_sequence = plaintext.decode(
-        "utf-8"
-    )
-
-
-    recovered_sha256 = hashlib.sha256(
-
-        plaintext
-
-    ).hexdigest()
-
-
-    return {
-
-        "sequence":
-            recovered_sequence,
-
-        "sha256":
-            recovered_sha256
-
-    }
-
+    plaintext = aes.decrypt(nonce, ciphertext_with_tag, None)
+    recovered_sequence = plaintext.decode("utf-8")
+    recovered_sha256 = hashlib.sha256(plaintext).hexdigest()
+    return {"sequence": recovered_sequence, "sha256": recovered_sha256}
 
 # ============================================================
 # 12. SELECT SAMPLE
 # ============================================================
-
-def select_demo_sample(
-
-    sample_name
-
-):
-
-
+def select_demo_sample(sample_name):
     if not sample_name:
-
         return (
-
             "⚪ Chưa chọn mẫu.",
-
             "",
-
             "",
-
             "⚪ Chưa thực hiện.",
-
             "⚪ Chưa mã hóa.",
-
             "",
-
             "",
-
             "",
-
             "",
-
             "",
-
             "⚪ Chưa gửi dữ liệu.",
-
             "⚪ Máy chủ chưa nhận dữ liệu.",
-
             "",
-
             "⚪ Chưa giải mã.",
-
             "⚪ Chưa kiểm tra.",
-
             "",
-
             "⚪ Chưa phân tích.",
-
             "",
-
             "",
-
             ""
-
         )
 
-
-    index = SAMPLE_NAMES.index(
-        sample_name
-    )
-
-
-    row = demo_df.iloc[
-        index
-    ]
-
-
-    sequence = str(
-
-        row[
-            "api_sequence"
-        ]
-
-    )
-
-
-    api_count = len(
-
-        sequence.split()
-
-    )
-
-
-    label = int(
-
-        row[
-            "malware"
-        ]
-
-    )
-
-
-    label_text = (
-
-        "Malware"
-
-        if label == 1
-
-        else
-
-        "Benign"
-
-    )
-
-
+    index = SAMPLE_NAMES.index(sample_name)
+    row = demo_df.iloc[index]
+    sequence = str(row["api_sequence"])
+    api_count = len(sequence.split())
+    label = int(row["malware"])
+    label_text = "Malware" if label == 1 else "Benign"
     sample_info = (
-
         f"**Mẫu:** {sample_name}\n\n"
-
         f"**Nguồn:** Test Set\n\n"
-
         f"**Nhãn thực tế:** {label_text}\n\n"
-
         f"**Số lượng API:** {api_count}"
-
     )
-
-
     return (
-
         sample_info,
-
         sequence,
-
         str(api_count),
-
         "⚪ Đã chọn mẫu. Chưa mã hóa.",
-
         "⚪ Chưa mã hóa.",
-
         "",
-
         "",
-
         "",
-
         "",
-
         "",
-
         "⚪ Chưa gửi dữ liệu.",
-
         "⚪ Máy chủ chưa nhận dữ liệu.",
-
         "",
-
         "⚪ Chưa giải mã.",
-
         "⚪ Chưa kiểm tra.",
-
         "",
-
         "⚪ Chưa phân tích.",
-
         "",
-
         "",
-
         ""
-
     )
-
 
 # ============================================================
 # 13. SEND DATA
 # ============================================================
-
-def send_data(
-
-    sample_name
-
-):
-
-
+def send_data(sample_name):
     if not sample_name:
-
         return (
-
             "⚠️ Chưa chọn mẫu.",
-
             "",
-
             "",
-
             "⚠️ Chưa thực hiện.",
-
             "⚠️ Chưa mã hóa.",
-
             "",
-
             "",
-
             "",
-
             "",
-
             "",
-
             "⚠️ Chưa gửi dữ liệu.",
-
             "⚠️ Máy chủ chưa nhận dữ liệu.",
-
             "",
-
             "⚪ Chưa giải mã.",
-
             "⚪ Chưa kiểm tra.",
-
             "",
-
             "⚪ Chưa phân tích.",
-
             "",
-
             "",
-
             ""
-
         )
 
-
-    index = SAMPLE_NAMES.index(
-        sample_name
-    )
-
-
-    row = demo_df.iloc[
-        index
-    ]
-
-
-    sequence = str(
-
-        row[
-            "api_sequence"
-        ]
-
-    )
-
-
-    api_count = len(
-
-        sequence.split()
-
-    )
-
-
-    label = int(
-
-        row[
-            "malware"
-        ]
-
-    )
-
-
-    label_text = (
-
-        "Malware"
-
-        if label == 1
-
-        else
-
-        "Benign"
-
-    )
-
-
+    index = SAMPLE_NAMES.index(sample_name)
+    row = demo_df.iloc[index]
+    sequence = str(row["api_sequence"])
+    api_count = len(sequence.split())
+    label = int(row["malware"])
+    label_text = "Malware" if label == 1 else "Benign"
     sample_info = (
-
         f"**Mẫu:** {sample_name}\n\n"
-
         f"**Nguồn:** Test Set\n\n"
-
         f"**Nhãn thực tế:** {label_text}\n\n"
-
         f"**Số lượng API:** {api_count}"
-
     )
-
-
-    encrypted = aes_encrypt_text(
-
-        sequence
-
+    encrypted = aes_encrypt_text(sequence)
+    payload_hex = encrypted["payload_hex"]
+    nonce_hex = encrypted["nonce_hex"]
+    ciphertext_hex = encrypted["ciphertext_hex"]
+    tag_hex = encrypted["tag_hex"]
+    sha256 = encrypted["sha256"]
+    log_info(
+        "security",
+        "Client payload encrypted with AES-256-GCM",
+        sample=sample_name,
+        api_count=api_count,
+        sha256_prefix=sha256[:12],
+        payload_bytes=len(payload_hex) // 2
     )
-
-
-    payload_hex = encrypted[
-        "payload_hex"
-    ]
-
-
-    nonce_hex = encrypted[
-        "nonce_hex"
-    ]
-
-
-    ciphertext_hex = encrypted[
-        "ciphertext_hex"
-    ]
-
-
-    tag_hex = encrypted[
-        "tag_hex"
-    ]
-
-
-    sha256 = encrypted[
-        "sha256"
-    ]
-
-
-    sender_status = (
-
-        "### ✅ Mã hóa thành công\n\n"
-
-        "API Sequence đã được mã hóa "
-        "bằng **AES-256-GCM**."
-
-    )
-
-
+    sender_status = "### ✅ Mã hóa thành công\n\nAPI Sequence đã được mã hóa bằng **AES-256-GCM**."
     network_status = (
-
         "### ✅ Đã gửi dữ liệu\n\n"
-
-        "Dữ liệu truyền qua mạng chỉ "
-        "gồm **Nonce + Ciphertext + Authentication Tag**."
-
+        "Dữ liệu truyền qua mạng chỉ gồm **Nonce + Ciphertext + Authentication Tag**."
     )
-
-
     server_receive_status = (
-
         "### 📥 Máy chủ đã nhận dữ liệu\n\n"
-
         "Máy chủ chưa giải mã.\n\n"
-
-        "Có thể sửa ciphertext trong ô "
-        "bên dưới để mô phỏng dữ liệu bị thay đổi."
-
+        "Có thể sửa ciphertext trong ô bên dưới để mô phỏng dữ liệu bị thay đổi."
     )
-
-
     return (
-
         sample_info,
-
         sequence,
-
         str(api_count),
-
         "✅ Ciphertext đã được tạo.",
-
         sender_status,
-
         ciphertext_hex,
-
         nonce_hex,
-
         tag_hex,
-
         sha256,
-
         payload_hex,
-
         network_status,
-
         server_receive_status,
-
         "",
-
         "⚪ Máy chủ chưa giải mã.",
-
         "⚪ Chưa kiểm tra.",
-
         "",
-
         "⚪ Chưa phân tích.",
-
         "",
-
         "",
-
         ""
-
     )
-
 
 # ============================================================
 # 14. SERVER DECRYPT + VERIFY + SEMALBERT
 # ============================================================
-
-def server_decrypt_and_analyze(
-
-    received_payload,
-
-    original_sha256
-
-):
-
-
+def server_decrypt_and_analyze(received_payload, original_sha256):
     if not received_payload:
-
         return (
-
             "⚪ Chưa có ciphertext.",
-
             "",
-
             "⚪ Chưa kiểm tra.",
-
             "",
-
             "⚪ Chưa phân tích.",
-
             "",
-
             "",
-
             ""
-
         )
-
 
     try:
-
-        decrypted = aes_decrypt_server(
-
-            received_payload
-
-        )
-
-
-        recovered_sequence = (
-
-            decrypted[
-                "sequence"
-            ]
-
-        )
-
-
-        recovered_sha256 = (
-
-            decrypted[
-                "sha256"
-            ]
-
-        )
-
+        decrypted = aes_decrypt_server(received_payload)
+        recovered_sequence = decrypted["sequence"]
+        recovered_sha256 = decrypted["sha256"]
 
         # ----------------------------------------------------
         # SHA-256
         # ----------------------------------------------------
-
         if recovered_sha256 != original_sha256:
-
-            return (
-
-                "❌ SHA-256 không khớp.",
-
-                recovered_sequence,
-
-                "❌ Dữ liệu không được xác nhận.",
-
-                recovered_sha256,
-
-                "⚪ Không chạy SeMalBERT.",
-
-                "",
-
-                "",
-
-                ""
-
+            log_warn(
+                "security",
+                "SHA-256 integrity verification failed; inference aborted",
+                expected_prefix=str(original_sha256)[:12],
+                actual_prefix=recovered_sha256[:12]
             )
-
+            return (
+                "❌ SHA-256 không khớp.",
+                recovered_sequence,
+                "❌ Dữ liệu không được xác nhận.",
+                recovered_sha256,
+                "⚪ Không chạy SeMalBERT.",
+                "",
+                "",
+                ""
+            )
 
         # ----------------------------------------------------
         # SHA OK
         # ----------------------------------------------------
-
         verify_status = (
-
             "### ✅ DỮ LIỆU HỢP LỆ\n\n"
-
             "✅ Authentication Tag hợp lệ  \n"
-
             "✅ AES-256-GCM giải mã thành công  \n"
-
-            "✅ SHA-256 khớp dữ liệu ban đầu  \n"
-
-            "✅ API Sequence được khôi phục"
-
+            "✅ SHA-256 khớp dữ liệu ban đầu  \n✅ API Sequence được khôi phục"
         )
-
 
         # ----------------------------------------------------
         # SEMALBERT
         # ----------------------------------------------------
-
         (
-
             prediction,
-
             confidence,
-
             benign_probability,
-
             malware_probability
-
-        ) = predict_semalbert(
-
-            recovered_sequence
-
+        ) = predict_semalbert(recovered_sequence)
+        verdict = "MALWARE" if prediction == 1 else "BENIGN"
+        log_info(
+            "security",
+            "Payload decrypted, verified, and classified",
+            sha256_prefix=recovered_sha256[:12],
+            verdict=verdict,
+            malware_prob_pct=round(float(malware_probability), 2),
+            benign_prob_pct=round(float(benign_probability), 2),
+            confidence_pct=round(float(confidence), 2)
         )
-
-
         if prediction == 1:
-
-            detection_result = (
-
-                "## 🚨 PHÁT HIỆN MÃ ĐỘC\n\n"
-
-                "SeMalBERT phân loại mẫu là "
-                "**MALWARE**."
-
-            )
-
+            detection_result = "## 🚨 PHÁT HIỆN MÃ ĐỘC\n\nSeMalBERT phân loại mẫu là **MALWARE**."
         else:
-
-            detection_result = (
-
-                "## ✅ CHƯƠNG TRÌNH BÌNH THƯỜNG\n\n"
-
-                "SeMalBERT phân loại mẫu là "
-                "**BENIGN**."
-
-            )
-
+            detection_result = "## ✅ CHƯƠNG TRÌNH BÌNH THƯỜNG\n\nSeMalBERT phân loại mẫu là **BENIGN**."
 
         server_status = (
-
             "### ✅ GIẢI MÃ THÀNH CÔNG\n\n"
-
-            "Authentication Tag hợp lệ. "
-            "Máy chủ có thể sử dụng dữ liệu."
-
+            "Authentication Tag hợp lệ. Máy chủ có thể sử dụng dữ liệu."
         )
-
-
         return (
-
             server_status,
-
             recovered_sequence,
-
             verify_status,
-
             recovered_sha256,
-
             detection_result,
-
             f"{benign_probability:.2f}%",
-
             f"{malware_probability:.2f}%",
-
             f"{confidence:.2f}%"
-
         )
-
-
     except Exception as e:
-
         # ----------------------------------------------------
         # Ciphertext bị sửa
         # ----------------------------------------------------
-
-        return (
-
-            "### ❌ GIẢI MÃ THẤT BẠI\n\n"
-
-            "**Authentication Tag không hợp lệ.**\n\n"
-
-            "Máy chủ từ chối dữ liệu đã nhận.",
-
-            "",
-
-            "### ❌ DỮ LIỆU KHÔNG HỢP LỆ\n\n"
-
-            f"{str(e)}",
-
-            "",
-
-            "## ❌ KHÔNG CHẠY SEMALBERT\n\n"
-
-            "Dữ liệu không được xác thực.",
-
-            "",
-
-            "",
-
-            ""
-
+        log_error(
+            "security",
+            "AES-256-GCM decryption or authentication tag verification failed",
+            error_type=type(e).__name__,
+            reason=str(e)
         )
-
+        return (
+            "### ❌ GIẢI MÃ THẤT BẠI\n\n"
+            "**Authentication Tag không hợp lệ.**\n\nMáy chủ từ chối dữ liệu đã nhận.",
+            "",
+            "### ❌ DỮ LIỆU KHÔNG HỢP LỆ\n\n" f"{str(e)}",
+            "",
+            "## ❌ KHÔNG CHẠY SEMALBERT\n\nDữ liệu không được xác thực.",
+            "",
+            "",
+            ""
+        )
 
 # ============================================================
 # 15. CSS
 # ============================================================
-
 CUSTOM_CSS = """
-
 body {
-
-    background:
-        #eef2f7 !important;
-
+    background: #eef2f7 !important;
 }
-
 
 .gradio-container {
-
-    max-width:
-        1450px !important;
-
-    margin:
-        auto !important;
-
-    padding:
-        25px 30px 40px 30px !important;
-
-    background:
-        #eef2f7 !important;
-
-    color:
-        #0f172a !important;
-
-    font-family:
-        Arial,
-        Helvetica,
-        sans-serif !important;
-
+    max-width: 1450px !important;
+    margin: auto !important;
+    padding: 25px 30px 40px 30px !important;
+    background: #eef2f7 !important;
+    color: #0f172a !important;
+    font-family: Arial, Helvetica, sans-serif !important;
 }
-
 
 .hero {
-
-    background:
-        linear-gradient(
-            135deg,
-            #1e40af,
-            #2563eb
-        ) !important;
-
-    padding:
-        38px 28px;
-
-    border-radius:
-        24px;
-
-    text-align:
-        center;
-
-    margin-bottom:
-        22px;
-
+    background: linear-gradient(135deg, #1e40af, #2563eb) !important;
+    padding: 38px 28px;
+    border-radius: 24px;
+    text-align: center;
+    margin-bottom: 22px;
 }
-
 
 .hero-title {
-
-    color:
-        white !important;
-
-    font-size:
-        38px;
-
-    font-weight:
-        800;
-
+    color: white !important;
+    font-size: 38px;
+    font-weight: 800;
 }
-
 
 .hero-subtitle {
-
-    color:
-        #dbeafe !important;
-
-    font-size:
-        16px;
-
-    margin-top:
-        8px;
-
+    color: #dbeafe !important;
+    font-size: 16px;
+    margin-top: 8px;
 }
-
 
 .card {
-
-    background:
-        white !important;
-
-    border:
-        1px solid
-        #dbe3ed !important;
-
-    border-radius:
-        20px !important;
-
-    padding:
-        24px !important;
-
-    margin-bottom:
-        20px !important;
-
-    box-shadow:
-        0 7px 22px
-        rgba(
-            15,
-            23,
-            42,
-            0.06
-        ) !important;
-
+    background: white !important;
+    border: 1px solid #dbe3ed !important;
+    border-radius: 20px !important;
+    padding: 24px !important;
+    margin-bottom: 20px !important;
+    box-shadow: 0 7px 22px rgba(15, 23, 42, 0.06) !important;
 }
-
 
 .endpoint {
-
-    background:
-        linear-gradient(
-            135deg,
-            #ffffff,
-            #f8fbff
-        ) !important;
-
-    border:
-        1px solid
-        #bfdbfe !important;
-
+    background: linear-gradient(135deg, #ffffff, #f8fbff) !important;
+    border: 1px solid #bfdbfe !important;
 }
-
 
 .server {
-
-    background:
-        linear-gradient(
-            135deg,
-            #eff6ff,
-            #ffffff
-        ) !important;
-
-    border:
-        1px solid
-        #93c5fd !important;
-
+    background: linear-gradient(135deg, #eff6ff, #ffffff) !important;
+    border: 1px solid #93c5fd !important;
 }
 
-
-textarea,
-input {
-
-    background:
-        white !important;
-
-    color:
-        #0f172a !important;
-
-    border:
-        1px solid
-        #cbd5e1 !important;
-
-    border-radius:
-        12px !important;
-
+textarea, input {
+    background: white !important;
+    color: #0f172a !important;
+    border: 1px solid #cbd5e1 !important;
+    border-radius: 12px !important;
 }
 
-
-.api-box textarea,
-.cipher-box textarea {
-
-    font-family:
-        Consolas,
-        "Courier New",
-        monospace !important;
-
-    font-size:
-        12px !important;
-
-    line-height:
-        1.5 !important;
-
-    word-break:
-        break-all !important;
-
+.api-box textarea, .cipher-box textarea {
+    font-family: Consolas, "Courier New", monospace !important;
+    font-size: 12px !important;
+    line-height: 1.5 !important;
+    word-break: break-all !important;
 }
-
 
 .network {
-
-    background:
-        #f8fafc !important;
-
-    border:
-        2px dashed
-        #94a3b8 !important;
-
-    border-radius:
-        16px !important;
-
-    padding:
-        18px !important;
-
-    margin:
-        6px 0 16px 0 !important;
-
+    background: #f8fafc !important;
+    border: 2px dashed #94a3b8 !important;
+    border-radius: 16px !important;
+    padding: 18px !important;
+    margin: 6px 0 16px 0 !important;
 }
-
 
 .result {
-
-    background:
-        #f8fafc !important;
-
-    border:
-        1px solid
-        #dbe3ed !important;
-
-    border-radius:
-        16px !important;
-
-    padding:
-        18px !important;
-
+    background: #f8fafc !important;
+    border: 1px solid #dbe3ed !important;
+    border-radius: 16px !important;
+    padding: 18px !important;
 }
-
 
 .status {
-
-    background:
-        #f8fafc !important;
-
-    border:
-        1px solid
-        #dbe3ed !important;
-
-    border-radius:
-        16px !important;
-
-    padding:
-        18px !important;
-
+    background: #f8fafc !important;
+    border: 1px solid #dbe3ed !important;
+    border-radius: 16px !important;
+    padding: 18px !important;
 }
-
 
 button {
-
-    border-radius:
-        12px !important;
-
-    min-height:
-        46px !important;
-
-    font-weight:
-        700 !important;
-
+    border-radius: 12px !important;
+    min-height: 46px !important;
+    font-weight: 700 !important;
 }
-
 
 .main-button {
-
-    min-height:
-        52px !important;
-
-    margin-top:
-        14px !important;
-
+    min-height: 52px !important;
+    margin-top: 14px !important;
 }
-
 
 .footer {
-
-    text-align:
-        center;
-
-    color:
-        #64748b !important;
-
-    padding:
-        22px;
-
-    font-size:
-        12px;
-
+    text-align: center;
+    color: #64748b !important;
+    padding: 22px;
+    font-size: 12px;
 }
-
 """
-
 
 # ============================================================
 # 16. BUILD APP
 # ============================================================
-
 with gr.Blocks(
-
-    title=
-        "SeMalBERT + AES-256-GCM",
-
-    css=
-        CUSTOM_CSS,
-
-    theme=
-        gr.themes.Soft(
-
-            primary_hue="blue",
-
-            secondary_hue="slate"
-
-        )
-
+    title="SeMalBERT + AES-256-GCM",
+    css=CUSTOM_CSS,
+    theme=gr.themes.Soft(primary_hue="blue", secondary_hue="slate")
 ) as app:
-
-
     # ========================================================
     # HEADER
     # ========================================================
-
-    gr.HTML(
-
-        """
+    gr.HTML("""
         <div class="hero">
 
             <div class="hero-title">
@@ -8697,660 +2520,210 @@ with gr.Blocks(
             </div>
 
         </div>
-        """
-
-    )
-
+        """)
 
     # ========================================================
     # SAMPLE
     # ========================================================
-
-    with gr.Column(
-        elem_classes="card"
-    ):
-
-        gr.Markdown(
-            "## 📋 Chọn mẫu kiểm tra"
-        )
-
-
+    with gr.Column(elem_classes="card"):
+        gr.Markdown("## 📋 Chọn mẫu kiểm tra")
         sample_dropdown = gr.Dropdown(
-
-            choices=
-                SAMPLE_NAMES,
-
-            value=
-                None,
-
-            label=
-                "Mẫu từ Test Set",
-
-            info=
-                "Random tối đa 30 mẫu từ Test Set."
-
+            choices=SAMPLE_NAMES,
+            value=None,
+            label="Mẫu từ Test Set",
+            info="Random tối đa 30 mẫu từ Test Set."
         )
-
-
-        sample_info = gr.Markdown(
-
-            "⚪ Chưa chọn mẫu."
-
-        )
-
+        sample_info = gr.Markdown("⚪ Chưa chọn mẫu.")
 
     # ========================================================
     # TWO COLUMNS
     # ========================================================
-
-    with gr.Row(
-        equal_height=True
-    ):
-
-
+    with gr.Row(equal_height=True):
         # ====================================================
         # CLIENT
         # ====================================================
-
-        with gr.Column(
-
-            scale=1,
-
-            elem_classes=
-                "card endpoint"
-
-        ):
-
-            gr.Markdown(
-
-                """
+        with gr.Column(scale=1, elem_classes="card endpoint"):
+            gr.Markdown("""
                 # 💻 MÁY GỬI
 
                 Máy tính đang chạy chương trình
-                """
-
-            )
-
-
-            gr.Markdown(
-                "### 1️⃣ Chuỗi API"
-            )
-
-
+                """)
+            gr.Markdown("### 1️⃣ Chuỗi API")
             api_box = gr.Textbox(
-
-                label=
-                    "API Function Sequence",
-
-                lines=
-                    8,
-
-                interactive=
-                    False,
-
-                elem_classes=
-                    "api-box"
-
+                label="API Function Sequence",
+                lines=8,
+                interactive=False,
+                elem_classes="api-box"
             )
-
-
-            api_count_output = gr.Textbox(
-
-                label=
-                    "🔢 Số lượng API",
-
-                interactive=
-                    False
-
-            )
-
-
-            gr.Markdown(
-                "### 2️⃣ Mã hóa"
-            )
-
-
-            sender_status = gr.Markdown(
-
-                "⚪ Chưa mã hóa."
-
-            )
-
-
+            api_count_output = gr.Textbox(label="🔢 Số lượng API", interactive=False)
+            gr.Markdown("### 2️⃣ Mã hóa")
+            sender_status = gr.Markdown("⚪ Chưa mã hóa.")
             encrypted_box = gr.Textbox(
-
-                label=
-                    "Ciphertext",
-
-                lines=
-                    7,
-
-                interactive=
-                    False,
-
-                elem_classes=
-                    "cipher-box"
-
+                label="Ciphertext",
+                lines=7,
+                interactive=False,
+                elem_classes="cipher-box"
             )
-
-
-            nonce_box = gr.Textbox(
-
-                label=
-                    "Nonce",
-
-                interactive=
-                    False
-
-            )
-
-
-            tag_box = gr.Textbox(
-
-                label=
-                    "Authentication Tag",
-
-                interactive=
-                    False
-
-            )
-
-
-            sha_box = gr.Textbox(
-
-                label=
-                    "SHA-256 dữ liệu gốc",
-
-                interactive=
-                    False
-
-            )
-
-
+            nonce_box = gr.Textbox(label="Nonce", interactive=False)
+            tag_box = gr.Textbox(label="Authentication Tag", interactive=False)
+            sha_box = gr.Textbox(label="SHA-256 dữ liệu gốc", interactive=False)
             send_button = gr.Button(
-
                 "📤 GỬI DỮ LIỆU",
-
-                variant=
-                    "primary",
-
-                size=
-                    "lg",
-
-                elem_classes=
-                    "main-button"
-
+                variant="primary",
+                size="lg",
+                elem_classes="main-button"
             )
-
 
     # ========================================================
     # SERVER
     # ========================================================
-
-        with gr.Column(
-
-            scale=1,
-
-            elem_classes=
-                "card server"
-
-        ):
-
-            gr.Markdown(
-
-                """
+        with gr.Column(scale=1, elem_classes="card server"):
+            gr.Markdown("""
                 # 🖥️ MÁY CHỦ
 
                 Máy chủ tiếp nhận và phân tích
-                """
-
-            )
-
-
-            with gr.Column(
-
-                elem_classes=
-                    "network"
-
-            ):
-
-                gr.Markdown(
-
-                    "### 🌐 3️⃣ Dữ liệu nhận từ mạng"
-
-                )
-
-
+                """)
+            with gr.Column(elem_classes="network"):
+                gr.Markdown("### 🌐 3️⃣ Dữ liệu nhận từ mạng")
                 network_box = gr.Textbox(
-
-                    label=
-                        "Ciphertext nhận tại máy chủ",
-
-                    lines=
-                        8,
-
-                    interactive=
-                        True,
-
-                    elem_classes=
-                        "cipher-box"
-
+                    label="Ciphertext nhận tại máy chủ",
+                    lines=8,
+                    interactive=True,
+                    elem_classes="cipher-box"
                 )
-
-
-                network_status = gr.Markdown(
-
-                    "⚪ Chưa gửi dữ liệu."
-
-                )
-
-
-                server_receive_status = gr.Markdown(
-
-                    "⚪ Máy chủ chưa nhận dữ liệu."
-
-                )
-
-
-                gr.Markdown(
-
-                    """
+                network_status = gr.Markdown("⚪ Chưa gửi dữ liệu.")
+                server_receive_status = gr.Markdown("⚪ Máy chủ chưa nhận dữ liệu.")
+                gr.Markdown("""
                     **Bạn có thể sửa ciphertext
                     để mô phỏng dữ liệu bị thay đổi.**
-                    """
+                    """)
 
-                )
-
-
-            gr.Markdown(
-
-                "### 🔓 4️⃣ Giải mã tại máy chủ"
-
-            )
-
-
-            server_decrypt_button = gr.Button(
-
-                "🔓 GIẢI MÃ TẠI MÁY CHỦ",
-
-                variant=
-                    "primary",
-
-                size=
-                    "lg"
-
-            )
-
-
-            server_decrypt_status = gr.Markdown(
-
-                "⚪ Máy chủ chưa giải mã."
-
-            )
-
-
+            gr.Markdown("### 🔓 4️⃣ Giải mã tại máy chủ")
+            server_decrypt_button = gr.Button("🔓 GIẢI MÃ TẠI MÁY CHỦ", variant="primary", size="lg")
+            server_decrypt_status = gr.Markdown("⚪ Máy chủ chưa giải mã.")
             decrypted_box = gr.Textbox(
-
-                label=
-                    "API Sequence khôi phục",
-
-                lines=
-                    7,
-
-                interactive=
-                    False,
-
-                elem_classes=
-                    "api-box"
-
+                label="API Sequence khôi phục",
+                lines=7,
+                interactive=False,
+                elem_classes="api-box"
             )
-
-
-            gr.Markdown(
-
-                "### 🔎 5️⃣ Kiểm tra dữ liệu"
-
-            )
-
-
-            server_verify = gr.Markdown(
-
-                "⚪ Chưa kiểm tra.",
-
-                elem_classes=
-                    "status"
-
-            )
-
-
-            recovered_sha_box = gr.Textbox(
-
-                label=
-                    "SHA-256 sau giải mã",
-
-                interactive=
-                    False
-
-            )
-
-
-            gr.Markdown(
-
-                "### 🧠 6️⃣ Phân tích bằng SeMalBERT"
-
-            )
-
-
-            detection_result = gr.Markdown(
-
-                "⚪ Chưa phân tích.",
-
-                elem_classes=
-                    "result"
-
-            )
-
-
+            gr.Markdown("### 🔎 5️⃣ Kiểm tra dữ liệu")
+            server_verify = gr.Markdown("⚪ Chưa kiểm tra.", elem_classes="status")
+            recovered_sha_box = gr.Textbox(label="SHA-256 sau giải mã", interactive=False)
+            gr.Markdown("### 🧠 6️⃣ Phân tích bằng SeMalBERT")
+            detection_result = gr.Markdown("⚪ Chưa phân tích.", elem_classes="result")
             with gr.Row():
+                benign_output = gr.Textbox(label="🟢 Xác suất Benign", interactive=False)
+                malware_output = gr.Textbox(label="🔴 Xác suất Malware", interactive=False)
 
-
-                benign_output = gr.Textbox(
-
-                    label=
-                        "🟢 Xác suất Benign",
-
-                    interactive=
-                        False
-
-                )
-
-
-                malware_output = gr.Textbox(
-
-                    label=
-                        "🔴 Xác suất Malware",
-
-                    interactive=
-                        False
-
-                )
-
-
-            confidence_output = gr.Textbox(
-
-                label=
-                    "🎯 Độ tin cậy",
-
-                interactive=
-                    False
-
-            )
-
+            confidence_output = gr.Textbox(label="🎯 Độ tin cậy", interactive=False)
 
     # ========================================================
     # FULL PIPELINE
     # ========================================================
-
-    with gr.Column(
-
-        elem_classes=
-            "card"
-
-    ):
-
-        gr.Markdown(
-            "## 🔄 Trạng thái hệ thống"
-        )
-
-
-        pipeline_status = gr.Markdown(
-
-            "⚪ Chưa thực hiện.",
-
-            elem_classes=
-                "status"
-
-        )
-
+    with gr.Column(elem_classes="card"):
+        gr.Markdown("## 🔄 Trạng thái hệ thống")
+        pipeline_status = gr.Markdown("⚪ Chưa thực hiện.", elem_classes="status")
 
     # ========================================================
     # FOOTER
     # ========================================================
-
-    gr.HTML(
-
-        """
+    gr.HTML("""
         <div class="footer">
 
             SeMalBERT · AES-256-GCM · SHA-256
 
         </div>
-        """
-
-    )
-
+        """)
 
     # ========================================================
     # EVENT 1 — SELECT
     # ========================================================
-
     sample_dropdown.change(
-
-        fn=
-            select_demo_sample,
-
-        inputs=[
-            sample_dropdown
-        ],
-
+        fn=select_demo_sample,
+        inputs=[sample_dropdown],
         outputs=[
-
             sample_info,
-
             api_box,
-
             api_count_output,
-
             pipeline_status,
-
             sender_status,
-
             encrypted_box,
-
             nonce_box,
-
             tag_box,
-
             sha_box,
-
             network_box,
-
             network_status,
-
             server_receive_status,
-
             decrypted_box,
-
             server_decrypt_status,
-
             server_verify,
-
             recovered_sha_box,
-
             detection_result,
-
             benign_output,
-
             malware_output,
-
             confidence_output
-
         ]
-
     )
-
 
     # ========================================================
     # EVENT 2 — SEND
     # ========================================================
-
     send_button.click(
-
-        fn=
-            send_data,
-
-        inputs=[
-            sample_dropdown
-        ],
-
+        fn=send_data,
+        inputs=[sample_dropdown],
         outputs=[
-
             sample_info,
-
             api_box,
-
             api_count_output,
-
             pipeline_status,
-
             sender_status,
-
             encrypted_box,
-
             nonce_box,
-
             tag_box,
-
             sha_box,
-
             network_box,
-
             network_status,
-
             server_receive_status,
-
             decrypted_box,
-
             server_decrypt_status,
-
             server_verify,
-
             recovered_sha_box,
-
             detection_result,
-
             benign_output,
-
             malware_output,
-
             confidence_output
-
         ]
-
     )
-
 
     # ========================================================
     # EVENT 3 — SERVER DECRYPT
     # ========================================================
-
     server_decrypt_button.click(
-
-        fn=
-            server_decrypt_and_analyze,
-
-        inputs=[
-
-            network_box,
-
-            sha_box
-
-        ],
-
+        fn=server_decrypt_and_analyze,
+        inputs=[network_box, sha_box],
         outputs=[
-
             server_decrypt_status,
-
             decrypted_box,
-
             server_verify,
-
             recovered_sha_box,
-
             detection_result,
-
             benign_output,
-
             malware_output,
-
             confidence_output
-
         ]
-
     )
-
 
 # ============================================================
 # 17. LAUNCH
 # ============================================================
-
-print(
-    "\n" + "=" * 80
-)
-
-print(
-    "🌐 WEB DEMO SẴN SÀNG"
-)
-
-print(
-    "=" * 80
-)
-
-print(
-    "✓ Random mẫu từ Test Set"
-)
-
-print(
-    "✓ Hiển thị API Sequence"
-)
-
-print(
-    "✓ SHA-256"
-)
-
-print(
-    "✓ AES-256-GCM Encrypt"
-)
-
-print(
-    "✓ Nonce + Ciphertext + Authentication Tag"
-)
-
-print(
-    "✓ Ciphertext có thể chỉnh sửa"
-)
-
-print(
-    "✓ Server Decrypt + Authentication"
-)
-
-print(
-    "✓ SHA-256 Verify"
-)
-
-print(
-    "✓ Chỉ dữ liệu hợp lệ mới chạy SeMalBERT"
-)
-
-print(
-    "=" * 80
-)
-
-
-app.launch(
-
+log_info(
+    "demo",
+    "Gradio web demo ready to launch",
     share=True,
-
-    debug=False
-
+    debug=False,
+    sample_count=DEMO_COUNT,
+    cipher="AES-256-GCM",
+    integrity="SHA-256"
 )
+app.launch(share=True, debug=False)
