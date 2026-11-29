@@ -2537,11 +2537,19 @@ button {
 # ============================================================
 # 16. BUILD APP
 # ============================================================
-with gr.Blocks(
-    title="SeMalBERT + AES-256-GCM",
-    css=CUSTOM_CSS,
-    theme=gr.themes.Soft(primary_hue="blue", secondary_hue="slate")
-) as app:
+import inspect
+from urllib.parse import urlparse
+
+DEMO_THEME = gr.themes.Soft(primary_hue="blue", secondary_hue="slate")
+_launch_params = inspect.signature(gr.Blocks.launch).parameters
+_style_in_launch = "css" in _launch_params and "theme" in _launch_params
+
+_blocks_kwargs = {"title": "SeMalBERT + AES-256-GCM"}
+if not _style_in_launch:
+    _blocks_kwargs["css"] = CUSTOM_CSS
+    _blocks_kwargs["theme"] = DEMO_THEME
+
+with gr.Blocks(**_blocks_kwargs) as app:
     # ========================================================
     # HEADER
     # ========================================================
@@ -2755,13 +2763,46 @@ with gr.Blocks(
 # ============================================================
 # 17. LAUNCH
 # ============================================================
+_launch_kwargs = {
+    "share": True,
+    "debug": False,
+    "inline": False,
+    "prevent_thread_lock": True
+}
+if _style_in_launch:
+    _launch_kwargs["css"] = CUSTOM_CSS
+    _launch_kwargs["theme"] = DEMO_THEME
+
 log_info(
     "demo",
-    "Gradio web demo ready to launch",
+    "Gradio web demo launching",
     share=True,
     debug=False,
     sample_count=DEMO_COUNT,
     cipher="AES-256-GCM",
     integrity="SHA-256"
 )
-app.launch(share=True, debug=False)
+_, _local_url, _share_url = app.launch(**_launch_kwargs)
+if _share_url:
+    log_info("demo", "Gradio public share link active", share_url=_share_url, local_url=_local_url)
+else:
+    _demo_port = urlparse(_local_url).port or 7860
+    log_warn(
+        "demo",
+        "Gradio public share tunnel unavailable; falling back to Colab native proxy",
+        local_url=_local_url,
+        port=_demo_port
+    )
+    try:
+        from google.colab import output as _colab_output
+
+        _colab_output.serve_kernel_port_as_window(_demo_port)
+        _colab_output.serve_kernel_port_as_iframe(_demo_port, height=900)
+        log_info("demo", "Colab native proxy ready", port=_demo_port)
+    except Exception as e:
+        log_warn(
+            "demo",
+            "Colab native proxy unavailable; open local URL directly",
+            local_url=_local_url,
+            reason=str(e)
+        )
