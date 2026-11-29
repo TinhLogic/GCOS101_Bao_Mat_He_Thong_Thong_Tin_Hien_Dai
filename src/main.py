@@ -2761,10 +2761,93 @@ with gr.Blocks(**_blocks_kwargs) as app:
     )
 
 # ============================================================
-# 17. LAUNCH
+# 17. LAUNCH (CLOUDFLARE QUICK TUNNEL)
 # ============================================================
+import platform
+import re
+import shutil
+import subprocess
+import threading
+import time
+import urllib.request
+
+_CLOUDFLARED_URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+
+
+def _stop_previous_demo_services():
+    prev_proc = globals().get("_CLOUDFLARED_PROC")
+    if prev_proc is not None and prev_proc.poll() is None:
+        try:
+            prev_proc.terminate()
+            prev_proc.wait(timeout=5)
+        except Exception:
+            try:
+                prev_proc.kill()
+            except Exception:
+                pass
+    prev_app = globals().get("_ACTIVE_GRADIO_APP")
+    if prev_app is not None and hasattr(prev_app, "close"):
+        try:
+            prev_app.close()
+        except Exception:
+            pass
+
+
+def _ensure_cloudflared_binary(binary_path="/tmp/cloudflared"):
+    existing = shutil.which("cloudflared")
+    if existing:
+        return existing
+    if os.path.exists(binary_path) and os.access(binary_path, os.X_OK):
+        return binary_path
+
+    arch = platform.machine().lower()
+    suffix = "arm64" if arch in ("aarch64", "arm64") else "amd64"
+    download_url = (
+        f"https://github.com/cloudflare/cloudflared/releases/latest/download/"
+        f"cloudflared-linux-{suffix}"
+    )
+    log_info("demo", "Downloading cloudflared binary", arch=suffix, dest=binary_path)
+    urllib.request.urlretrieve(download_url, binary_path)
+    os.chmod(binary_path, 0o755)
+    return binary_path
+
+
+def _start_cloudflare_quick_tunnel(local_url, timeout_sec=30):
+    cloudflared_bin = _ensure_cloudflared_binary()
+    proc = subprocess.Popen(
+        [cloudflared_bin, "tunnel", "--url", local_url.rstrip("/"), "--no-autoupdate"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1
+    )
+    found = {"url": None}
+    ready_event = threading.Event()
+
+    def _reader():
+        if proc.stdout is None:
+            return
+        for line in proc.stdout:
+            if not ready_event.is_set():
+                match = _CLOUDFLARED_URL_RE.search(line)
+                if match:
+                    found["url"] = match.group(0)
+                    ready_event.set()
+
+    threading.Thread(target=_reader, daemon=True).start()
+    ready_event.wait(timeout=timeout_sec)
+    if found["url"] is None:
+        if proc.poll() is None:
+            proc.terminate()
+        raise RuntimeError(f"Timed out waiting for Cloudflare Quick Tunnel URL after {timeout_sec}s")
+    return proc, found["url"]
+
+
+_stop_previous_demo_services()
+
 _launch_kwargs = {
-    "share": True,
+    "server_name": "127.0.0.1",
+    "share": False,
     "debug": False,
     "inline": False,
     "prevent_thread_lock": True
@@ -2776,33 +2859,55 @@ if _style_in_launch:
 log_info(
     "demo",
     "Gradio web demo launching",
-    share=True,
+    tunnel="cloudflare_quick_tunnel",
     debug=False,
     sample_count=DEMO_COUNT,
     cipher="AES-256-GCM",
     integrity="SHA-256"
 )
-_, _local_url, _share_url = app.launch(**_launch_kwargs)
-if _share_url:
-    log_info("demo", "Gradio public share link active", share_url=_share_url, local_url=_local_url)
-else:
-    _demo_port = urlparse(_local_url).port or 7860
-    log_warn(
+_, _local_url, _ = app.launch(**_launch_kwargs)
+_ACTIVE_GRADIO_APP = app
+_demo_port = urlparse(_local_url).port or 7860
+
+try:
+    _CLOUDFLARED_PROC, _public_url = _start_cloudflare_quick_tunnel(_local_url, timeout_sec=30)
+    log_info(
         "demo",
-        "Gradio public share tunnel unavailable; falling back to Colab native proxy",
+        "Cloudflare Quick Tunnel active",
+        public_url=_public_url,
         local_url=_local_url,
         port=_demo_port
     )
     try:
+        from IPython.display import HTML, display as _ipython_display
+
+        _ipython_display(
+            HTML(
+                f'<div style="padding:12px 16px;border-radius:10px;background:#eff6ff;'
+                f'border:1px solid #93c5fd;font-family:sans-serif;">'
+                f'<strong>Web Demo (Cloudflare Quick Tunnel):</strong> '
+                f'<a href="{_public_url}" target="_blank" rel="noopener noreferrer">'
+                f'{_public_url}</a></div>'
+            )
+        )
+    except Exception:
+        pass
+except Exception as e:
+    log_warn(
+        "demo",
+        "Cloudflare Quick Tunnel failed; falling back to Colab iframe",
+        local_url=_local_url,
+        port=_demo_port,
+        reason=str(e)
+    )
+    try:
         from google.colab import output as _colab_output
 
-        _colab_output.serve_kernel_port_as_window(_demo_port)
         _colab_output.serve_kernel_port_as_iframe(_demo_port, height=900)
-        log_info("demo", "Colab native proxy ready", port=_demo_port)
-    except Exception as e:
+    except Exception as inner_e:
         log_warn(
             "demo",
-            "Colab native proxy unavailable; open local URL directly",
+            "Colab iframe fallback unavailable; open local URL directly",
             local_url=_local_url,
-            reason=str(e)
+            reason=str(inner_e)
         )
