@@ -205,7 +205,45 @@ configure_enterprise_logging()
 # ============================================================
 # MOUNT GOOGLE DRIVE
 # ============================================================
-drive.mount("/content/drive")
+DRIVE_MOUNT_POINT = "/content/drive"
+
+
+def _is_drive_mounted(mountpoint):
+    if os.path.ismount(mountpoint):
+        return True
+    if os.path.exists("/proc/mounts"):
+        norm = os.path.realpath(mountpoint).rstrip("/")
+        try:
+            with open("/proc/mounts", "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 2 and (parts[1] == norm or parts[1].startswith(norm + "/")):
+                        return True
+        except OSError:
+            pass
+    return False
+
+
+def _mount_google_drive_safely(mountpoint=DRIVE_MOUNT_POINT):
+    if _is_drive_mounted(mountpoint):
+        log_info("boot", "Google Drive already mounted", mountpoint=mountpoint)
+        return
+
+    if os.path.isdir(mountpoint) and os.listdir(mountpoint):
+        backup_path = f"{mountpoint}_local_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        os.rename(mountpoint, backup_path)
+        log_warn(
+            "boot",
+            "Moved non-empty local directory at mountpoint before mounting",
+            mountpoint=mountpoint,
+            backup_path=backup_path
+        )
+
+    drive.mount(mountpoint)
+    log_info("boot", "Google Drive mounted", mountpoint=mountpoint)
+
+
+_mount_google_drive_safely(DRIVE_MOUNT_POINT)
 
 # ============================================================
 # PROJECT PATH
