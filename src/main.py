@@ -1852,6 +1852,7 @@ if torch.cuda.is_available():
 # ============================================================
 import os
 import sys
+import random
 import hashlib
 import base64
 import logging
@@ -2162,13 +2163,13 @@ def aes_decrypt_server(payload_hex):
     return {"sequence": recovered_sequence, "sha256": recovered_sha256}
 
 # ============================================================
-# 11B. UI HTML RENDER HELPERS (CLAUDE EDITORIAL DESIGN SYSTEM)
+# 11B. UI HTML RENDER HELPERS (CLAUDE EDITORIAL MULTI-STEP WIZARD)
 # ============================================================
 import html as _html
 
 _SVG_CHECK = (
     '<svg class="cl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
-    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    'stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
     '<polyline points="20 6 9 17 4 12"/></svg>'
 )
 _SVG_ALERT = (
@@ -2179,7 +2180,7 @@ _SVG_ALERT = (
 )
 _SVG_X = (
     '<svg class="cl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
-    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    'stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
     '<circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/>'
     '<line x1="9" y1="9" x2="15" y2="15"/></svg>'
 )
@@ -2193,6 +2194,68 @@ _SVG_CLOCK = (
     'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
     '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>'
 )
+
+_WIZARD_STEPS = [
+    (1, "Chọn mẫu", "EMBER2024 Test Set"),
+    (2, "Mã hóa", "AES-256-GCM + SHA-256"),
+    (3, "Kênh mạng", "Kiểm thử Tamper"),
+    (4, "Phân tích", "Xác thực & SeMalBERT")
+]
+
+
+def _render_progress_bar(active_step, note="", tone="active"):
+    pct_map = {1: 0, 2: 33.33, 3: 66.66, 4: 100}
+    fill_pct = pct_map.get(active_step, 0)
+    fill_cls = "cl-pb-fill"
+    if tone == "error":
+        fill_cls += " is-error"
+    elif tone == "success":
+        fill_cls += " is-success"
+
+    nodes = []
+    for num, title, sub in _WIZARD_STEPS:
+        if tone == "error" and num == active_step:
+            cls = "cl-pb-node is-error"
+            badge_inner = _SVG_X
+        elif tone == "success" and num == active_step:
+            cls = "cl-pb-node is-done"
+            badge_inner = _SVG_CHECK
+        elif num < active_step:
+            cls = "cl-pb-node is-done"
+            badge_inner = _SVG_CHECK
+        elif num == active_step:
+            cls = "cl-pb-node is-current"
+            badge_inner = str(num)
+        else:
+            cls = "cl-pb-node"
+            badge_inner = str(num)
+        nodes.append(
+            f'<div class="{cls}">'
+            f'<div class="cl-pb-dot">{badge_inner}</div>'
+            f'<div class="cl-pb-meta">'
+            f'<span class="cl-pb-title">{_html.escape(title)}</span>'
+            f'<span class="cl-pb-sub">{_html.escape(sub)}</span>'
+            f'</div>'
+            f'</div>'
+        )
+
+    note_html = (
+        f'<div class="cl-pb-note">{_html.escape(str(note))}</div>'
+        if note
+        else ""
+    )
+    return (
+        '<div class="cl-progress-card" role="progressbar" '
+        f'aria-valuemin="1" aria-valuemax="4" aria-valuenow="{active_step}">'
+        '<div class="cl-pb-track-wrap">'
+        '<div class="cl-pb-track">'
+        f'<div class="{fill_cls}" style="width:{fill_pct}%;"></div>'
+        '</div>'
+        f'<div class="cl-pb-nodes">{"".join(nodes)}</div>'
+        '</div>'
+        f'{note_html}'
+        '</div>'
+    )
 
 
 def _render_status_card(tone, badge, title, detail):
@@ -2222,7 +2285,7 @@ def _render_sample_meta(sample_name=None, label_text=None, api_count=None):
     if not sample_name:
         return (
             '<div class="cl-meta-empty" role="status">'
-            'Chọn một mẫu từ danh sách Test Set để bắt đầu kiểm thử luồng mã hóa và phân loại.'
+            'Chọn một mẫu ở danh sách trên hoặc nhấn <strong>Chọn ngẫu nhiên</strong> để nạp chuỗi API.'
             '</div>'
         )
     safe_name = _html.escape(str(sample_name))
@@ -2242,67 +2305,32 @@ def _render_sample_meta(sample_name=None, label_text=None, api_count=None):
     )
 
 
-def _render_pipeline_stepper(active_step, summary, tone="neutral"):
-    steps = [
-        ("01", "Chọn mẫu"),
-        ("02", "Mã hóa AES-256-GCM"),
-        ("03", "Giải mã & Xác thực"),
-        ("04", "Phân loại SeMalBERT")
-    ]
-    items_html = []
-    for idx, (num, label) in enumerate(steps, start=1):
-        if tone == "error" and idx == active_step:
-            cls = "cl-step is-error"
-        elif idx < active_step:
-            cls = "cl-step is-done"
-        elif idx == active_step:
-            cls = "cl-step is-active"
-        else:
-            cls = "cl-step"
-        items_html.append(
-            f'<div class="{cls}"><span class="cl-step-num">{num}</span>'
-            f'<span class="cl-step-label">{label}</span></div>'
-        )
-    safe_summary = _html.escape(str(summary))
-    return (
-        f'<div class="cl-stepper-wrap cl-tone-{tone}" role="status" aria-live="polite">'
-        f'<div class="cl-stepper">{"".join(items_html)}</div>'
-        f'<div class="cl-stepper-note">{safe_summary}</div>'
-        f'</div>'
-    )
-
-
 def _render_verify_card(state, detail=""):
     if state == "idle":
         return _render_status_card(
             "neutral",
             "Chờ kiểm tra",
             "Chưa xác thực tính toàn vẹn",
-            "Bấm Giải mã & Phân tích để kiểm tra Authentication Tag và SHA-256."
+            "Hệ thống sẽ xác thực Authentication Tag và SHA-256 trước khi chạy mô hình."
         )
     if state == "ok":
         checks = [
             "Authentication Tag (GCM 128-bit) hợp lệ",
             "Giải mã AES-256-GCM thành công",
             "SHA-256 khớp hoàn toàn với dữ liệu gốc",
-            "Chuỗi API đã được khôi phục nguyên vẹn"
+            "Chuỗi API được khôi phục nguyên vẹn"
         ]
         rows = "".join(f'<li>{_SVG_CHECK}<span>{c}</span></li>' for c in checks)
         return (
             '<div class="cl-verify cl-tone-success" role="status" aria-live="polite">'
             '<div class="cl-status-head">'
             f'<span class="cl-pill cl-pill-success">{_SVG_CHECK}<span>Đã xác thực</span></span>'
-            '<span class="cl-status-title">Dữ liệu hợp lệ và toàn vẹn</span>'
+            '<span class="cl-status-title">Toàn vẹn mật mã đạt yêu cầu</span>'
             '</div>'
             f'<ul class="cl-checklist">{rows}</ul>'
             '</div>'
         )
-    return _render_status_card(
-        "error",
-        "Từ chối",
-        "Xác thực toàn vẹn thất bại",
-        detail
-    )
+    return _render_status_card("error", "Từ chối", "Xác thực toàn vẹn thất bại", detail)
 
 
 def _render_verdict_card(state, detail=""):
@@ -2339,117 +2367,116 @@ def _render_verdict_card(state, detail=""):
     )
 
 
-# ============================================================
-# 12. SELECT SAMPLE
-# ============================================================
-def select_demo_sample(sample_name):
-    idle_sender = _render_status_card(
-        "neutral", "Chờ mã hóa", "Chưa tạo bản mã", "Nhấn Mã hóa & Gửi dữ liệu để thực hiện AES-256-GCM."
-    )
-    idle_network = _render_status_card(
-        "neutral", "Chưa truyền", "Kênh mạng đang trống", "Chưa có gói tin nào được gửi tới máy chủ."
-    )
-    idle_receive = _render_status_card(
-        "neutral", "Chờ nhận", "Máy chủ chưa nhận dữ liệu", "Gói tin sau khi gửi sẽ xuất hiện tại ô Ciphertext."
-    )
-    idle_decrypt = _render_status_card(
-        "neutral", "Chờ giải mã", "Máy chủ chưa giải mã", "Thực hiện bước gửi dữ liệu trước khi giải mã."
-    )
-    idle_verify = _render_verify_card("idle")
-    idle_verdict = _render_verdict_card("idle")
-
-    if not sample_name:
+def _render_metrics_grid(benign_pct=None, malware_pct=None, confidence_pct=None):
+    if benign_pct is None or malware_pct is None or confidence_pct is None:
         return (
-            _render_sample_meta(),
-            "",
-            "",
-            _render_pipeline_stepper(0, "Chưa chọn mẫu kiểm tra."),
-            idle_sender,
-            "",
-            "",
-            "",
-            "",
-            "",
-            idle_network,
-            idle_receive,
-            "",
-            idle_decrypt,
-            idle_verify,
-            "",
-            idle_verdict,
-            "",
-            "",
-            ""
+            '<div class="cl-metrics-grid">'
+            '<div class="cl-metric-box"><span class="cl-meta-label">Xác suất Benign</span>'
+            '<span class="cl-metric-val">—</span></div>'
+            '<div class="cl-metric-box"><span class="cl-meta-label">Xác suất Malware</span>'
+            '<span class="cl-metric-val">—</span></div>'
+            '<div class="cl-metric-box"><span class="cl-meta-label">Độ tin cậy</span>'
+            '<span class="cl-metric-val">—</span></div>'
+            '</div>'
         )
-
-    index = SAMPLE_NAMES.index(sample_name)
-    row = demo_df.iloc[index]
-    sequence = str(row["api_sequence"])
-    api_count = len(sequence.split())
-    label = int(row["malware"])
-    label_text = "Malware" if label == 1 else "Benign"
-    sample_info = _render_sample_meta(sample_name, label_text, api_count)
+    b_val = max(0.0, min(100.0, float(benign_pct)))
+    m_val = max(0.0, min(100.0, float(malware_pct)))
+    c_val = max(0.0, min(100.0, float(confidence_pct)))
     return (
-        sample_info,
-        sequence,
-        f"{api_count:,}",
-        _render_pipeline_stepper(1, f"Đã nạp {sample_name} ({api_count:,} API). Sẵn sàng mã hóa.", "info"),
-        idle_sender,
-        "",
-        "",
-        "",
-        "",
-        "",
-        idle_network,
-        idle_receive,
-        "",
-        idle_decrypt,
-        idle_verify,
-        "",
-        idle_verdict,
-        "",
-        "",
-        ""
+        '<div class="cl-metrics-grid">'
+        '<div class="cl-metric-box">'
+        '<span class="cl-meta-label">Xác suất Benign</span>'
+        f'<span class="cl-metric-val">{b_val:.2f}%</span>'
+        f'<div class="cl-bar"><div class="cl-bar-fill is-benign" style="width:{b_val:.2f}%;"></div></div>'
+        '</div>'
+        '<div class="cl-metric-box">'
+        '<span class="cl-meta-label">Xác suất Malware</span>'
+        f'<span class="cl-metric-val">{m_val:.2f}%</span>'
+        f'<div class="cl-bar"><div class="cl-bar-fill is-malware" style="width:{m_val:.2f}%;"></div></div>'
+        '</div>'
+        '<div class="cl-metric-box">'
+        '<span class="cl-meta-label">Độ tin cậy</span>'
+        f'<span class="cl-metric-val">{c_val:.2f}%</span>'
+        f'<div class="cl-bar"><div class="cl-bar-fill is-conf" style="width:{c_val:.2f}%;"></div></div>'
+        '</div>'
+        '</div>'
     )
 
-# ============================================================
-# 13. SEND DATA
-# ============================================================
-def send_data(sample_name):
-    if not sample_name:
-        warn_card = _render_status_card(
-            "warning", "Thiếu đầu vào", "Chưa chọn mẫu kiểm tra", "Hãy chọn một mẫu từ danh sách Test Set trước."
-        )
-        return (
-            _render_sample_meta(),
-            "",
-            "",
-            _render_pipeline_stepper(1, "Vui lòng chọn một mẫu trước khi gửi dữ liệu.", "warning"),
-            warn_card,
-            "",
-            "",
-            "",
-            "",
-            "",
-            warn_card,
-            _render_status_card("neutral", "Chờ nhận", "Máy chủ chưa nhận dữ liệu", "Chưa có gói tin được gửi."),
-            "",
-            _render_status_card("neutral", "Chờ giải mã", "Máy chủ chưa giải mã", "Chưa có bản mã để xử lý."),
-            _render_verify_card("idle"),
-            "",
-            _render_verdict_card("idle"),
-            "",
-            "",
-            ""
-        )
 
+def _step_updates(active_step):
+    return (
+        gr.update(visible=(active_step == 1)),
+        gr.update(visible=(active_step == 2)),
+        gr.update(visible=(active_step == 3)),
+        gr.update(visible=(active_step == 4))
+    )
+
+
+def _load_sample_record(sample_name):
     index = SAMPLE_NAMES.index(sample_name)
     row = demo_df.iloc[index]
     sequence = str(row["api_sequence"])
     api_count = len(sequence.split())
-    label = int(row["malware"])
-    label_text = "Malware" if label == 1 else "Benign"
-    sample_info = _render_sample_meta(sample_name, label_text, api_count)
+    label_text = "Malware" if int(row["malware"]) == 1 else "Benign"
+    return sequence, api_count, label_text
+
+
+# ============================================================
+# 12. STEP 1 — SELECT / RANDOM SAMPLE
+# ============================================================
+def on_select_sample(sample_name):
+    if not sample_name:
+        return (
+            _render_sample_meta(),
+            "",
+            "",
+            _render_progress_bar(1, "Bước 1/4: Chọn một mẫu từ Test Set để bắt đầu.")
+        )
+    sequence, api_count, label_text = _load_sample_record(sample_name)
+    return (
+        _render_sample_meta(sample_name, label_text, api_count),
+        sequence,
+        "",
+        _render_progress_bar(
+            1,
+            f"Đã nạp {sample_name} ({api_count:,} API). Nhấn Tiếp tục: Mã hóa AES-256-GCM."
+        )
+    )
+
+
+def on_pick_random_sample(current_name):
+    pool = [n for n in SAMPLE_NAMES if n != current_name] or SAMPLE_NAMES
+    chosen = random.choice(pool)
+    meta_html, seq, hint, pb_html = on_select_sample(chosen)
+    return chosen, meta_html, seq, hint, pb_html
+
+
+# ============================================================
+# 13. STEP 2 & STEP 3 — ENCRYPT, NAVIGATE & TAMPER LAB
+# ============================================================
+def on_encrypt_and_next(sample_name):
+    if not sample_name:
+        warn = _render_status_card(
+            "warning",
+            "Thiếu mẫu",
+            "Chưa chọn mẫu kiểm tra",
+            "Hãy chọn một mẫu trong danh sách hoặc bấm Chọn ngẫu nhiên trước khi tiếp tục."
+        )
+        return (
+            _render_progress_bar(1, "Vui lòng chọn mẫu kiểm tra trước khi mã hóa.", "active"),
+            *_step_updates(1),
+            warn,
+            _render_status_card("neutral", "Chờ mã hóa", "Chưa có dữ liệu", ""),
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            _render_status_card("neutral", "Nguyên vẹn", "Chưa có gói tin", "")
+        )
+
+    sequence, api_count, _ = _load_sample_record(sample_name)
     encrypted = aes_encrypt_text(sequence)
     payload_hex = encrypted["payload_hex"]
     nonce_hex = encrypted["nonce_hex"]
@@ -2468,62 +2495,103 @@ def send_data(sample_name):
         "success",
         "Đã mã hóa",
         "AES-256-GCM hoàn tất",
-        f"Đã sinh Nonce 96-bit, Ciphertext và Authentication Tag 128-bit ({len(payload_hex) // 2:,} bytes)."
+        f"Đã tạo Nonce 96-bit, Ciphertext và Authentication Tag 128-bit ({len(payload_hex) // 2:,} bytes)."
     )
-    network_status = _render_status_card(
+    tamper_status = _render_status_card(
         "info",
-        "Đang trên kênh truyền",
-        "Đã gửi gói tin mã hóa",
-        "Gói tin truyền qua mạng chỉ gồm Nonce + Ciphertext + Authentication Tag."
-    )
-    server_receive_status = _render_status_card(
-        "warning",
-        "Mô phỏng Tamper",
-        "Máy chủ đã nhận gói tin",
-        "Bạn có thể sửa trực tiếp chuỗi HEX phía trên để kiểm thử khả năng phát hiện giả mạo."
+        "Gói tin nguyên vẹn",
+        "Sẵn sàng giải mã tại máy chủ",
+        "Bạn có thể giải mã ngay hoặc nhấn Giả lập sửa 1 byte để kiểm thử phát hiện giả mạo."
     )
     return (
-        sample_info,
-        sequence,
-        f"{api_count:,}",
-        _render_pipeline_stepper(
-            2,
-            "Bản mã đã gửi tới máy chủ. Nhấn Giải mã & Phân tích ở cột bên phải.",
-            "info"
-        ),
+        _render_progress_bar(2, "Bước 2/4: Kiểm tra thông số mật mã AES-256-GCM và gửi qua mạng."),
+        *_step_updates(2),
+        "",
         sender_status,
         ciphertext_hex,
         nonce_hex,
         tag_hex,
         sha256,
         payload_hex,
-        network_status,
-        server_receive_status,
-        "",
-        _render_status_card("neutral", "Sẵn sàng", "Chờ lệnh giải mã", "Nhấn Giải mã & Phân tích để xác thực gói tin."),
-        _render_verify_card("idle"),
-        "",
-        _render_verdict_card("idle"),
-        "",
-        "",
-        ""
+        payload_hex,
+        tamper_status
     )
 
+
+def on_go_step1():
+    return (
+        _render_progress_bar(1, "Bước 1/4: Chọn hoặc đổi mẫu kiểm tra."),
+        *_step_updates(1)
+    )
+
+
+def on_go_step2():
+    return (
+        _render_progress_bar(2, "Bước 2/4: Xem lại bản mã AES-256-GCM."),
+        *_step_updates(2)
+    )
+
+
+def on_go_step3():
+    return (
+        _render_progress_bar(3, "Bước 3/4: Kênh mạng — gửi nguyên vẹn hoặc giả lập sửa gói tin."),
+        *_step_updates(3)
+    )
+
+
+def on_tamper_payload(current_payload):
+    if not current_payload or len(current_payload) < 26:
+        return (
+            current_payload,
+            _render_status_card("warning", "Không thể sửa", "Payload trống hoặc quá ngắn", "Hãy mã hóa dữ liệu ở Bước 2 trước.")
+        )
+    # Flip 1 hex nibble inside ciphertext region (after 24-char 12-byte nonce)
+    pos = min(24, len(current_payload) - 1)
+    ch = current_payload[pos].lower()
+    flipped = "1" if ch != "1" else "2"
+    tampered = current_payload[:pos] + flipped + current_payload[pos + 1 :]
+    log_warn("security", "Simulated ciphertext tampering in demo UI", hex_offset=pos)
+    return (
+        tampered,
+        _render_status_card(
+            "warning",
+            "Đã sửa đổi (Tampered)",
+            f"Đã thay đổi ký tự HEX tại vị trí #{pos}",
+            "Dự kiến khi sang Bước 4, AES-256-GCM sẽ phát hiện sai Authentication Tag và chặn SeMalBERT."
+        )
+    )
+
+
+def on_restore_payload(original_payload):
+    if not original_payload:
+        return (
+            "",
+            _render_status_card("neutral", "Chưa có bản gốc", "Không tìm thấy gói tin gốc", "")
+        )
+    return (
+        original_payload,
+        _render_status_card(
+            "info",
+            "Đã khôi phục",
+            "Gói tin đã trở về nguyên vẹn",
+            "Nhấn Giải mã & Phân tích để xác thực và chạy SeMalBERT."
+        )
+    )
+
+
 # ============================================================
-# 14. SERVER DECRYPT + VERIFY + SEMALBERT
+# 14. STEP 4 — SERVER DECRYPT + VERIFY + SEMALBERT
 # ============================================================
 def server_decrypt_and_analyze(received_payload, original_sha256):
     if not received_payload:
         return (
-            _render_status_card("warning", "Chưa có dữ liệu", "Chưa có bản mã để giải mã", "Hãy gửi dữ liệu từ phía Máy gửi trước."),
+            _render_progress_bar(4, "Chưa có bản mã tại máy chủ.", "error"),
+            *_step_updates(4),
+            _render_verdict_card("blocked", "Chưa có bản mã để giải mã. Hãy quay lại Bước 1–3."),
+            _render_metrics_grid(),
+            _render_verify_card("error", "Payload trống."),
             "",
-            _render_verify_card("idle"),
-            "",
-            _render_verdict_card("idle"),
-            "",
-            "",
-            "",
-            _render_pipeline_stepper(2, "Chưa có bản mã tại máy chủ. Hãy gửi dữ liệu trước.", "warning")
+            ""
         )
 
     try:
@@ -2542,27 +2610,19 @@ def server_decrypt_and_analyze(received_payload, original_sha256):
                 actual_prefix=recovered_sha256[:12]
             )
             return (
-                _render_status_card(
-                    "error", "Hash không khớp", "Từ chối dữ liệu", "SHA-256 sau giải mã không khớp với bản gốc."
-                ),
+                _render_progress_bar(4, "Bị chặn tại Bước 4: SHA-256 không khớp với bản gốc.", "error"),
+                *_step_updates(4),
+                _render_verdict_card("blocked", "Giá trị băm SHA-256 sai lệch nên tiến trình suy luận SeMalBERT bị chặn."),
+                _render_metrics_grid(),
+                _render_verify_card("error", "SHA-256 sau giải mã không trùng khớp với dữ liệu ban đầu."),
                 recovered_sequence,
-                _render_verify_card("error", "Giá trị băm SHA-256 không trùng khớp với dữ liệu ban đầu."),
-                recovered_sha256,
-                _render_verdict_card("blocked", "Băm SHA-256 sai lệch nên tiến trình suy luận SeMalBERT bị chặn."),
-                "",
-                "",
-                "",
-                _render_pipeline_stepper(3, "Dừng tại bước xác thực: SHA-256 không khớp.", "error")
+                recovered_sha256
             )
 
         # ----------------------------------------------------
-        # SHA OK
+        # SHA OK -> SEMALBERT
         # ----------------------------------------------------
         verify_status = _render_verify_card("ok")
-
-        # ----------------------------------------------------
-        # SEMALBERT
-        # ----------------------------------------------------
         (
             prediction,
             confidence,
@@ -2579,32 +2639,20 @@ def server_decrypt_and_analyze(received_payload, original_sha256):
             benign_prob_pct=round(float(benign_probability), 2),
             confidence_pct=round(float(confidence), 2)
         )
-        detection_result = _render_verdict_card("malware" if prediction == 1 else "benign")
-        server_status = _render_status_card(
-            "success",
-            "Giải mã thành công",
-            "Authentication Tag hợp lệ",
-            "Dữ liệu đã được giải mã, xác thực toàn vẹn và chuyển sang SeMalBERT."
-        )
         return (
-            server_status,
-            recovered_sequence,
-            verify_status,
-            recovered_sha256,
-            detection_result,
-            f"{benign_probability:.2f}%",
-            f"{malware_probability:.2f}%",
-            f"{confidence:.2f}%",
-            _render_pipeline_stepper(
+            _render_progress_bar(
                 4,
-                f"Hoàn tất toàn bộ luồng. SeMalBERT kết luận: {verdict} ({confidence:.2f}%).",
-                "error" if prediction == 1 else "success"
-            )
+                f"Hoàn tất 4/4 bước — SeMalBERT phân loại: {verdict} (độ tin cậy {confidence:.2f}%).",
+                "success"
+            ),
+            *_step_updates(4),
+            _render_verdict_card("malware" if prediction == 1 else "benign"),
+            _render_metrics_grid(benign_probability, malware_probability, confidence),
+            verify_status,
+            recovered_sequence,
+            recovered_sha256
         )
     except Exception as e:
-        # ----------------------------------------------------
-        # Ciphertext bị sửa
-        # ----------------------------------------------------
         log_error(
             "security",
             "AES-256-GCM decryption or authentication tag verification failed",
@@ -2613,24 +2661,41 @@ def server_decrypt_and_analyze(received_payload, original_sha256):
         )
         err_detail = str(e) or type(e).__name__
         return (
-            _render_status_card(
-                "error",
-                "Giải mã thất bại",
-                "Authentication Tag không hợp lệ",
-                "Phát hiện bản mã đã bị chỉnh sửa hoặc hư hỏng trên đường truyền. Máy chủ từ chối gói tin."
-            ),
+            _render_progress_bar(4, "Bị chặn tại Bước 4: Authentication Tag không hợp lệ (phát hiện sửa đổi).", "error"),
+            *_step_updates(4),
+            _render_verdict_card("blocked", "Phát hiện gói tin bị chỉnh sửa trên đường truyền nên máy chủ từ chối chạy SeMalBERT."),
+            _render_metrics_grid(),
+            _render_verify_card("error", f"AES-256-GCM từ chối gói tin ({err_detail})."),
             "",
-            _render_verify_card("error", f"AES-256-GCM phát hiện giả mạo ({err_detail})."),
-            "",
-            _render_verdict_card("blocked", "Dữ liệu không vượt qua xác thực mật mã nên không chạy SeMalBERT."),
-            "",
-            "",
-            "",
-            _render_pipeline_stepper(3, "Dừng tại bước giải mã: phát hiện bản mã bị sửa đổi.", "error")
+            ""
         )
 
+
+def on_reset_wizard():
+    return (
+        _render_progress_bar(1, "Bước 1/4: Chọn một mẫu từ Test Set để bắt đầu."),
+        *_step_updates(1),
+        None,
+        _render_sample_meta(),
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        _render_status_card("neutral", "Chờ mã hóa", "Chưa có dữ liệu", ""),
+        _render_status_card("neutral", "Nguyên vẹn", "Chưa có gói tin", ""),
+        _render_verdict_card("idle"),
+        _render_metrics_grid(),
+        _render_verify_card("idle"),
+        "",
+        ""
+    )
+
 # ============================================================
-# 15. CSS (CLAUDE EDITORIAL DESIGN SYSTEM — getdesign/claude)
+# 15. CSS (CLAUDE EDITORIAL DESIGN SYSTEM — MULTI-STEP WIZARD)
 # ============================================================
 CUSTOM_CSS = """
 @import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;500;600&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap');
@@ -2679,25 +2744,25 @@ body, .gradio-container {
 }
 
 .gradio-container {
-    max-width: 1240px !important;
+    max-width: 960px !important;
     margin: 0 auto !important;
-    padding: 0 24px 48px 24px !important;
+    padding: 0 20px 36px 20px !important;
 }
 
 .gradio-container footer {
     display: none !important;
 }
 
-/* Top Navigation Bar */
+/* Compact Top Bar */
 .cl-topnav {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
-    min-height: 64px;
-    padding: 14px 0;
+    gap: 12px;
+    min-height: 58px;
+    padding: 12px 0;
     border-bottom: 1px solid var(--cl-hairline);
-    margin-bottom: 36px;
+    margin-bottom: 18px;
     flex-wrap: wrap;
 }
 
@@ -2706,15 +2771,14 @@ body, .gradio-container {
     align-items: center;
     gap: 10px;
     color: var(--cl-ink);
-    font-family: var(--cl-font-sans);
     font-size: 15px;
     font-weight: 600;
     letter-spacing: -0.01em;
 }
 
 .cl-spike-mark {
-    width: 22px;
-    height: 22px;
+    width: 20px;
+    height: 20px;
     color: var(--cl-primary);
     flex-shrink: 0;
 }
@@ -2722,241 +2786,212 @@ body, .gradio-container {
 .cl-nav-tags {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     flex-wrap: wrap;
 }
 
 .cl-nav-pill {
     display: inline-flex;
     align-items: center;
-    padding: 4px 12px;
+    padding: 3px 10px;
     border-radius: var(--cl-radius-pill);
     background: var(--cl-surface-card);
     color: var(--cl-ink);
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 500;
-    letter-spacing: 0.02em;
 }
 
-.cl-nav-pill-coral {
-    background: var(--cl-primary);
-    color: var(--cl-on-primary);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-}
-
-/* Hero Band (Editorial 2-column: Cream left + Dark Product Mockup right) */
-.cl-hero {
-    display: grid;
-    grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.95fr);
-    gap: 32px;
-    align-items: center;
-    padding: 12px 0 40px 0;
-}
-
-.cl-eyebrow {
-    font-family: var(--cl-font-sans);
-    font-size: 12px;
-    font-weight: 500;
-    letter-spacing: 1.5px;
-    text-transform: uppercase;
-    color: var(--cl-primary);
-    margin-bottom: 14px;
-}
-
-.cl-hero-title {
-    font-family: var(--cl-font-display) !important;
-    font-size: 48px !important;
-    font-weight: 500 !important;
-    line-height: 1.08 !important;
-    letter-spacing: -0.02em !important;
-    color: var(--cl-ink) !important;
-    margin: 0 0 16px 0 !important;
-}
-
-.cl-hero-sub {
-    font-size: 16px;
-    line-height: 1.6;
-    color: var(--cl-body);
-    margin: 0;
-    max-width: 560px;
-}
-
-.cl-hero-dark-card {
-    background: var(--cl-surface-dark);
-    color: var(--cl-on-dark);
-    border-radius: var(--cl-radius-xl);
-    padding: 24px 26px;
-}
-
-.cl-dark-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding-bottom: 14px;
+/* Multi-step Progress Bar */
+.cl-progress-card {
+    background: var(--cl-surface-soft);
+    border: 1px solid var(--cl-hairline);
+    border-radius: var(--cl-radius-lg);
+    padding: 18px 22px 14px 22px;
     margin-bottom: 16px;
-    border-bottom: 1px solid rgba(250, 249, 245, 0.08);
-    font-family: var(--cl-font-mono);
-    font-size: 12px;
-    color: var(--cl-on-dark-soft);
 }
 
-.cl-dark-dots {
-    display: inline-flex;
+.cl-pb-track-wrap {
+    position: relative;
+}
+
+.cl-pb-track {
+    position: absolute;
+    top: 15px;
+    left: 12%;
+    right: 12%;
+    height: 3px;
+    background: var(--cl-hairline);
+    border-radius: var(--cl-radius-pill);
+    overflow: hidden;
+    z-index: 0;
+}
+
+.cl-pb-fill {
+    height: 100%;
+    background: var(--cl-primary);
+    border-radius: var(--cl-radius-pill);
+    transition: width 260ms ease, background-color 200ms ease;
+}
+
+.cl-pb-fill.is-success {
+    background: var(--cl-success);
+}
+
+.cl-pb-fill.is-error {
+    background: var(--cl-error);
+}
+
+.cl-pb-nodes {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.cl-pb-node {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
     gap: 6px;
 }
 
-.cl-dark-dots span {
-    width: 8px;
-    height: 8px;
-    border-radius: 9999px;
-    background: var(--cl-surface-dark-elevated);
-    border: 1px solid rgba(250, 249, 245, 0.16);
-}
-
-.cl-arch-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: grid;
-    gap: 12px;
-}
-
-.cl-arch-list li {
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
-    padding: 10px 12px;
-    border-radius: var(--cl-radius-md);
-    background: var(--cl-surface-dark-soft);
-    font-size: 13px;
-    line-height: 1.45;
-}
-
-.cl-arch-step {
+.cl-pb-dot {
+    width: 32px;
+    height: 32px;
+    border-radius: var(--cl-radius-pill);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     font-family: var(--cl-font-mono);
-    font-size: 11px;
-    color: var(--cl-primary);
-    background: rgba(204, 120, 92, 0.14);
-    padding: 2px 7px;
-    border-radius: var(--cl-radius-sm);
-    flex-shrink: 0;
+    font-size: 12.5px;
+    font-weight: 600;
+    background: var(--cl-canvas);
+    color: var(--cl-muted);
+    border: 2px solid var(--cl-hairline);
+    transition: all 200ms ease;
 }
 
-.cl-arch-list strong {
-    display: block;
+.cl-pb-node.is-current .cl-pb-dot {
+    background: var(--cl-primary);
+    color: var(--cl-on-primary);
+    border-color: var(--cl-primary);
+    box-shadow: 0 0 0 4px rgba(204, 120, 92, 0.18);
+}
+
+.cl-pb-node.is-done .cl-pb-dot {
+    background: var(--cl-surface-dark);
     color: var(--cl-on-dark);
-    font-weight: 500;
-    margin-bottom: 2px;
+    border-color: var(--cl-surface-dark);
 }
 
-.cl-arch-list small {
-    color: var(--cl-on-dark-soft);
-    font-size: 12px;
+.cl-pb-node.is-error .cl-pb-dot {
+    background: var(--cl-error);
+    color: #ffffff;
+    border-color: var(--cl-error);
+    box-shadow: 0 0 0 4px rgba(198, 69, 69, 0.16);
 }
 
-/* Cards & Surface Rhythm (Color-block first, hairline borders, shadow rare) */
-.cl-feature-band {
-    background: var(--cl-surface-card) !important;
-    border: 1px solid var(--cl-hairline) !important;
-    border-radius: var(--cl-radius-lg) !important;
-    padding: 28px !important;
-    margin-bottom: 24px !important;
-    box-shadow: none !important;
+.cl-pb-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
 }
 
-.cl-panel-client {
+.cl-pb-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--cl-muted);
+}
+
+.cl-pb-node.is-current .cl-pb-title,
+.cl-pb-node.is-done .cl-pb-title {
+    color: var(--cl-ink);
+}
+
+.cl-pb-node.is-error .cl-pb-title {
+    color: #8f2424;
+}
+
+.cl-pb-sub {
+    font-size: 11px;
+    color: var(--cl-muted-soft);
+}
+
+.cl-pb-note {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--cl-hairline);
+    font-size: 13px;
+    color: var(--cl-body);
+    text-align: center;
+}
+
+/* Main Step Card (Fits comfortably in 1 viewport) */
+.cl-step-card {
     background: var(--cl-canvas) !important;
     border: 1px solid var(--cl-hairline) !important;
     border-radius: var(--cl-radius-lg) !important;
-    padding: 28px !important;
+    padding: 24px 26px !important;
     box-shadow: none !important;
 }
 
-.cl-panel-server {
-    background: var(--cl-surface-soft) !important;
-    border: 1px solid var(--cl-hairline) !important;
-    border-radius: var(--cl-radius-lg) !important;
-    padding: 28px !important;
-    box-shadow: none !important;
+.cl-step-head {
+    margin-bottom: 14px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--cl-hairline-soft);
 }
 
-.cl-panel-head {
-    padding-bottom: 16px;
-    margin-bottom: 18px;
-    border-bottom: 1px solid var(--cl-hairline);
-}
-
-.cl-panel-kicker {
+.cl-step-kicker {
     font-size: 11px;
-    font-weight: 500;
+    font-weight: 600;
     letter-spacing: 1.4px;
     text-transform: uppercase;
-    color: var(--cl-muted);
-    margin-bottom: 6px;
+    color: var(--cl-primary);
+    margin-bottom: 4px;
 }
 
-.cl-panel-title {
+.cl-step-title {
     font-family: var(--cl-font-display) !important;
-    font-size: 30px !important;
+    font-size: 32px !important;
     font-weight: 500 !important;
-    line-height: 1.15 !important;
+    line-height: 1.12 !important;
     letter-spacing: -0.02em !important;
     color: var(--cl-ink) !important;
     margin: 0 0 4px 0 !important;
 }
 
-.cl-panel-desc {
-    font-size: 14px;
+.cl-step-desc {
+    font-size: 13.5px;
     color: var(--cl-muted);
     margin: 0;
 }
 
-.cl-step-heading {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin: 18px 0 8px 0;
-    font-size: 14px;
-    font-weight: 600;
-    color: var(--cl-ink);
-}
-
-.cl-step-tag {
-    font-family: var(--cl-font-mono);
-    font-size: 11px;
-    font-weight: 500;
-    color: var(--cl-muted);
-    background: var(--cl-surface-card);
-    border: 1px solid var(--cl-hairline);
-    padding: 2px 8px;
-    border-radius: var(--cl-radius-pill);
-}
-
 /* Sample Metadata Grid */
 .cl-meta-empty {
-    padding: 14px 16px;
+    padding: 12px 14px;
     border-radius: var(--cl-radius-md);
-    background: var(--cl-canvas);
+    background: var(--cl-surface-soft);
     border: 1px solid var(--cl-hairline);
     color: var(--cl-muted);
-    font-size: 14px;
+    font-size: 13.5px;
 }
 
 .cl-meta-grid {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 12px;
+    gap: 10px;
 }
 
 .cl-meta-item {
-    background: var(--cl-canvas);
+    background: var(--cl-surface-soft);
     border: 1px solid var(--cl-hairline);
     border-radius: var(--cl-radius-md);
-    padding: 12px 14px;
+    padding: 10px 12px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
     min-width: 0;
 }
 
@@ -2969,7 +3004,7 @@ body, .gradio-container {
 }
 
 .cl-meta-val {
-    font-size: 15px;
+    font-size: 14.5px;
     font-weight: 600;
     color: var(--cl-ink);
     overflow: hidden;
@@ -2982,85 +3017,7 @@ body, .gradio-container {
     font-variant-numeric: tabular-nums;
 }
 
-/* Pipeline Stepper */
-.cl-stepper-wrap {
-    background: var(--cl-canvas);
-    border: 1px solid var(--cl-hairline);
-    border-radius: var(--cl-radius-lg);
-    padding: 18px 22px;
-    margin-bottom: 24px;
-}
-
-.cl-stepper {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 10px;
-    margin-bottom: 12px;
-}
-
-.cl-step {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 10px 12px;
-    border-radius: var(--cl-radius-md);
-    background: var(--cl-surface-soft);
-    border: 1px solid var(--cl-hairline-soft);
-    color: var(--cl-muted);
-    font-size: 13px;
-    font-weight: 500;
-}
-
-.cl-step-num {
-    font-family: var(--cl-font-mono);
-    font-size: 11px;
-    padding: 2px 6px;
-    border-radius: var(--cl-radius-sm);
-    background: var(--cl-surface-card);
-    color: var(--cl-muted);
-}
-
-.cl-step.is-done {
-    background: var(--cl-surface-card);
-    border-color: var(--cl-hairline);
-    color: var(--cl-ink);
-}
-
-.cl-step.is-done .cl-step-num {
-    background: rgba(93, 184, 114, 0.18);
-    color: #266b38;
-}
-
-.cl-step.is-active {
-    background: var(--cl-surface-dark);
-    border-color: var(--cl-surface-dark);
-    color: var(--cl-on-dark);
-}
-
-.cl-step.is-active .cl-step-num {
-    background: var(--cl-primary);
-    color: var(--cl-on-primary);
-}
-
-.cl-step.is-error {
-    background: rgba(198, 69, 69, 0.08);
-    border-color: rgba(198, 69, 69, 0.35);
-    color: #8f2424;
-}
-
-.cl-step.is-error .cl-step-num {
-    background: var(--cl-error);
-    color: #ffffff;
-}
-
-.cl-stepper-note {
-    font-size: 13px;
-    color: var(--cl-body);
-    padding-top: 10px;
-    border-top: 1px solid var(--cl-hairline-soft);
-}
-
-/* Status Cards & Pills */
+/* Status Cards, Pills & Checklist */
 .cl-icon {
     width: 14px;
     height: 14px;
@@ -3068,35 +3025,37 @@ body, .gradio-container {
 }
 
 .cl-status, .cl-verify {
-    background: var(--cl-canvas);
+    background: var(--cl-surface-soft);
     border: 1px solid var(--cl-hairline);
     border-radius: var(--cl-radius-md);
-    padding: 14px 16px;
+    padding: 12px 14px;
 }
 
 .cl-tone-success {
+    background: #f3f9f4;
     border-color: rgba(93, 184, 114, 0.45);
 }
 
 .cl-tone-warning {
+    background: #fdf8ee;
     border-color: rgba(212, 160, 23, 0.45);
 }
 
 .cl-tone-error {
+    background: #fcf3f3;
     border-color: rgba(198, 69, 69, 0.45);
-    background: rgba(198, 69, 69, 0.04);
 }
 
 .cl-status-head {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     flex-wrap: wrap;
-    margin-bottom: 6px;
+    margin-bottom: 4px;
 }
 
 .cl-status-title {
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 600;
     color: var(--cl-ink);
 }
@@ -3104,7 +3063,7 @@ body, .gradio-container {
 .cl-status-detail {
     margin: 0;
     font-size: 13px;
-    line-height: 1.5;
+    line-height: 1.45;
     color: var(--cl-body);
 }
 
@@ -3112,51 +3071,33 @@ body, .gradio-container {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 3px 10px;
+    padding: 2px 10px;
     border-radius: var(--cl-radius-pill);
     font-size: 12px;
     font-weight: 500;
     width: fit-content;
 }
 
-.cl-pill-neutral {
-    background: var(--cl-surface-card);
-    color: var(--cl-body);
-}
-
-.cl-pill-info {
-    background: rgba(93, 184, 166, 0.16);
-    color: #1f6b5d;
-}
-
-.cl-pill-success {
-    background: rgba(93, 184, 114, 0.18);
-    color: #226433;
-}
-
-.cl-pill-warning {
-    background: rgba(232, 165, 90, 0.22);
-    color: #7c4d12;
-}
-
-.cl-pill-error {
-    background: rgba(198, 69, 69, 0.14);
-    color: #962626;
-}
+.cl-pill-neutral { background: var(--cl-surface-card); color: var(--cl-body); }
+.cl-pill-info { background: rgba(93, 184, 166, 0.16); color: #1f6b5d; }
+.cl-pill-success { background: rgba(93, 184, 114, 0.18); color: #226433; }
+.cl-pill-warning { background: rgba(232, 165, 90, 0.24); color: #7c4d12; }
+.cl-pill-error { background: rgba(198, 69, 69, 0.14); color: #962626; }
 
 .cl-checklist {
     list-style: none;
-    margin: 10px 0 0 0;
+    margin: 8px 0 0 0;
     padding: 0;
     display: grid;
-    gap: 6px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 14px;
 }
 
 .cl-checklist li {
     display: flex;
     align-items: center;
-    gap: 8px;
-    font-size: 13px;
+    gap: 7px;
+    font-size: 12.5px;
     color: var(--cl-body-strong);
 }
 
@@ -3164,10 +3105,10 @@ body, .gradio-container {
     color: #2c7a42;
 }
 
-/* Verdict Banner */
+/* Verdict Banner + Inline Probability Bars */
 .cl-verdict {
     border-radius: var(--cl-radius-lg);
-    padding: 20px 22px;
+    padding: 18px 20px;
     border: 1px solid var(--cl-hairline);
 }
 
@@ -3176,22 +3117,22 @@ body, .gradio-container {
     font-weight: 600;
     letter-spacing: 1.4px;
     text-transform: uppercase;
-    margin-bottom: 6px;
+    margin-bottom: 4px;
 }
 
 .cl-verdict-title {
     font-family: var(--cl-font-display);
-    font-size: 28px;
+    font-size: 30px;
     font-weight: 600;
-    line-height: 1.15;
+    line-height: 1.12;
     letter-spacing: -0.01em;
-    margin-bottom: 6px;
+    margin-bottom: 4px;
 }
 
 .cl-verdict-desc {
     margin: 0;
     font-size: 13.5px;
-    line-height: 1.5;
+    line-height: 1.45;
 }
 
 .cl-verdict-benign {
@@ -3212,33 +3153,50 @@ body, .gradio-container {
     color: var(--cl-on-dark);
 }
 
-.cl-verdict-blocked .cl-verdict-eyebrow {
-    color: var(--cl-accent-amber);
+.cl-verdict-blocked .cl-verdict-eyebrow { color: var(--cl-accent-amber); }
+.cl-verdict-blocked .cl-verdict-desc { color: var(--cl-on-dark-soft); }
+
+.cl-metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
 }
 
-.cl-verdict-blocked .cl-verdict-desc {
-    color: var(--cl-on-dark-soft);
-}
-
-/* Network Tamper Lab Container */
-.cl-network-zone {
-    background: var(--cl-surface-card) !important;
-    border: 1px dashed var(--cl-primary) !important;
-    border-radius: var(--cl-radius-lg) !important;
-    padding: 18px !important;
-    margin: 6px 0 18px 0 !important;
-}
-
-.cl-tamper-hint {
-    font-size: 12.5px;
-    color: var(--cl-body);
-    padding: 10px 12px;
-    border-radius: var(--cl-radius-md);
-    background: var(--cl-canvas);
+.cl-metric-box {
+    background: var(--cl-surface-soft);
     border: 1px solid var(--cl-hairline);
+    border-radius: var(--cl-radius-md);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
 }
 
-/* Inputs & Dark Code Windows (Claude Code Window Card Aesthetic) */
+.cl-metric-val {
+    font-family: var(--cl-font-mono);
+    font-size: 22px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--cl-ink);
+}
+
+.cl-bar {
+    height: 6px;
+    background: var(--cl-hairline);
+    border-radius: var(--cl-radius-pill);
+    overflow: hidden;
+}
+
+.cl-bar-fill {
+    height: 100%;
+    border-radius: var(--cl-radius-pill);
+}
+
+.cl-bar-fill.is-benign { background: var(--cl-success); }
+.cl-bar-fill.is-malware { background: var(--cl-error); }
+.cl-bar-fill.is-conf { background: var(--cl-primary); }
+
+/* Inputs & Dark Code Windows */
 .gradio-container label span, .gradio-container .block-info {
     font-family: var(--cl-font-sans) !important;
     color: var(--cl-muted) !important;
@@ -3269,14 +3227,9 @@ body, .gradio-container {
     border-radius: var(--cl-radius-md) !important;
     font-family: var(--cl-font-mono) !important;
     font-size: 12.5px !important;
-    line-height: 1.6 !important;
+    line-height: 1.55 !important;
     word-break: break-all !important;
-    padding: 14px !important;
-}
-
-.cl-code-box textarea:focus {
-    border-color: var(--cl-primary) !important;
-    box-shadow: 0 0 0 3px rgba(204, 120, 92, 0.25) !important;
+    padding: 12px 14px !important;
 }
 
 .cl-mono-input input, .cl-mono-input textarea {
@@ -3285,28 +3238,24 @@ body, .gradio-container {
     font-variant-numeric: tabular-nums !important;
 }
 
-.cl-metric-input input {
-    font-family: var(--cl-font-mono) !important;
-    font-size: 18px !important;
-    font-weight: 600 !important;
-    font-variant-numeric: tabular-nums !important;
-    color: var(--cl-ink) !important;
-    text-align: right !important;
-    padding: 10px 14px !important;
+/* Action Footer & Buttons (Claude Warm Coral Primary + Cream Hairline Secondary) */
+.cl-action-bar {
+    margin-top: 14px !important;
+    padding-top: 14px !important;
+    border-top: 1px solid var(--cl-hairline-soft) !important;
+    align-items: center !important;
 }
 
-/* Primary CTA Buttons — Claude Warm Coral (#cc785c) */
 .gradio-container button.primary, .cl-btn-primary button {
     background: var(--cl-primary) !important;
     color: var(--cl-on-primary) !important;
     border: 1px solid var(--cl-primary) !important;
     border-radius: var(--cl-radius-md) !important;
-    min-height: 44px !important;
-    padding: 10px 20px !important;
+    min-height: 42px !important;
+    padding: 10px 18px !important;
     font-family: var(--cl-font-sans) !important;
     font-size: 14px !important;
     font-weight: 500 !important;
-    letter-spacing: 0.01em !important;
     box-shadow: none !important;
     transition: background-color 140ms ease;
 }
@@ -3316,69 +3265,77 @@ body, .gradio-container {
     border-color: var(--cl-primary-active) !important;
 }
 
-.gradio-container button.primary:active, .cl-btn-primary button:active {
-    background: var(--cl-primary-active) !important;
+.gradio-container button.secondary, .cl-btn-secondary button {
+    background: var(--cl-canvas) !important;
+    color: var(--cl-ink) !important;
+    border: 1px solid var(--cl-hairline) !important;
+    border-radius: var(--cl-radius-md) !important;
+    min-height: 42px !important;
+    padding: 10px 16px !important;
+    font-family: var(--cl-font-sans) !important;
+    font-size: 14px !important;
+    font-weight: 500 !important;
+    box-shadow: none !important;
 }
 
-/* Dark Footer (Claude signature dark closing band) */
+.gradio-container button.secondary:hover, .cl-btn-secondary button:hover {
+    background: var(--cl-surface-card) !important;
+    border-color: var(--cl-surface-cream-strong) !important;
+}
+
+.cl-btn-tamper button {
+    background: #fcf3f3 !important;
+    color: #962626 !important;
+    border: 1px solid rgba(198, 69, 69, 0.4) !important;
+    border-radius: var(--cl-radius-md) !important;
+    min-height: 40px !important;
+    font-size: 13.5px !important;
+    font-weight: 500 !important;
+}
+
+.cl-btn-tamper button:hover {
+    background: rgba(198, 69, 69, 0.14) !important;
+}
+
+/* Compact Dark Footer */
 .cl-footer {
-    margin-top: 32px;
+    margin-top: 18px;
     background: var(--cl-surface-dark);
     color: var(--cl-on-dark-soft);
     border-radius: var(--cl-radius-lg);
-    padding: 28px 32px;
+    padding: 16px 22px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 12px;
     flex-wrap: wrap;
-    font-size: 13px;
+    font-size: 12.5px;
 }
 
 .cl-footer-brand {
     display: inline-flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     color: var(--cl-on-dark);
     font-weight: 500;
 }
 
-/* Responsive Breakpoints (Tablet <= 1024px, Mobile <= 768px) */
-@media (max-width: 1024px) {
-    .cl-hero {
-        grid-template-columns: 1fr;
-        gap: 24px;
-    }
-    .cl-meta-grid, .cl-stepper {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-}
-
 @media (max-width: 768px) {
-    .gradio-container {
-        padding: 0 14px 32px 14px !important;
-    }
-    .cl-hero-title {
-        font-size: 34px !important;
-    }
-    .cl-meta-grid, .cl-stepper {
-        grid-template-columns: 1fr;
-    }
-    .cl-feature-band, .cl-panel-client, .cl-panel-server {
-        padding: 18px !important;
-    }
+    .gradio-container { padding: 0 12px 24px 12px !important; }
+    .cl-step-card { padding: 16px !important; }
+    .cl-step-title { font-size: 26px !important; }
+    .cl-pb-sub { display: none; }
+    .cl-meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .cl-metrics-grid, .cl-checklist { grid-template-columns: 1fr; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-    * {
-        transition: none !important;
-        animation: none !important;
-    }
+    * { transition: none !important; animation: none !important; }
 }
 """
 
 # ============================================================
-# 16. BUILD APP
+# 16. BUILD APP (4-STEP WIZARD WITH MULTI-STEP PROGRESS BAR)
 # ============================================================
 import inspect
 from urllib.parse import urlparse
@@ -3409,8 +3366,10 @@ if not _style_in_launch:
     _blocks_kwargs["theme"] = DEMO_THEME
 
 with gr.Blocks(**_blocks_kwargs) as app:
+    original_payload_state = gr.State("")
+
     # ========================================================
-    # TOP NAV & EDITORIAL HERO
+    # COMPACT TOP NAV
     # ========================================================
     gr.HTML("""
         <header class="cl-topnav">
@@ -3425,187 +3384,158 @@ with gr.Blocks(**_blocks_kwargs) as app:
                 <span>SeMalBERT Security Lab</span>
             </div>
             <div class="cl-nav-tags">
-                <span class="cl-nav-pill">EMBER2024 Win32</span>
+                <span class="cl-nav-pill">EMBER2024</span>
                 <span class="cl-nav-pill">AES-256-GCM</span>
                 <span class="cl-nav-pill">SHA-256</span>
-                <span class="cl-nav-pill cl-nav-pill-coral">LIVE DEMO</span>
             </div>
         </header>
-
-        <section class="cl-hero">
-            <div>
-                <div class="cl-eyebrow">SECURITY TELEMETRY &amp; MALWARE ANALYSIS</div>
-                <h1 class="cl-hero-title">Phát hiện mã độc từ chuỗi API trên kênh truyền xác thực</h1>
-                <p class="cl-hero-sub">
-                    Mô phỏng trọn vẹn vòng đời bảo vệ dữ liệu: trích xuất chuỗi gọi hàm API ở máy gửi,
-                    mã hóa xác thực bằng AES-256-GCM kèm băm SHA-256, kiểm thử tấn công sửa đổi gói tin
-                    và chỉ chạy mô hình SeMalBERT khi dữ liệu hoàn toàn nguyên vẹn.
-                </p>
-            </div>
-            <div class="cl-hero-dark-card">
-                <div class="cl-dark-bar">
-                    <span>security-pipeline.flow</span>
-                    <span class="cl-dark-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-                </div>
-                <ol class="cl-arch-list">
-                    <li>
-                        <span class="cl-arch-step">01</span>
-                        <div><strong>Client API Telemetry</strong><small>Chọn mẫu thực tế từ EMBER2024 Test Set</small></div>
-                    </li>
-                    <li>
-                        <span class="cl-arch-step">02</span>
-                        <div><strong>AES-256-GCM + SHA-256</strong><small>Tạo Nonce 96-bit, Ciphertext &amp; Auth Tag 128-bit</small></div>
-                    </li>
-                    <li>
-                        <span class="cl-arch-step">03</span>
-                        <div><strong>Tamper &amp; Integrity Gate</strong><small>Từ chối ngay nếu sai Auth Tag hoặc SHA-256</small></div>
-                    </li>
-                    <li>
-                        <span class="cl-arch-step">04</span>
-                        <div><strong>SeMalBERT Classification</strong><small>BERT + Multi-scale CNN + LSTM + External Attention</small></div>
-                    </li>
-                </ol>
-            </div>
-        </section>
     """)
 
     # ========================================================
-    # SAMPLE SELECTION BAND
+    # MULTI-STEP PROGRESS BAR
     # ========================================================
-    with gr.Column(elem_classes="cl-feature-band"):
+    progress_bar = gr.HTML(
+        _render_progress_bar(1, "Bước 1/4: Chọn một mẫu từ Test Set để bắt đầu.")
+    )
+
+    # ========================================================
+    # STEP 1 — SELECT SAMPLE
+    # ========================================================
+    with gr.Column(visible=True, elem_classes="cl-step-card") as step1_panel:
         gr.HTML(
-            '<div class="cl-panel-kicker">BƯỚC KHỞI TẠO</div>'
-            '<h2 class="cl-panel-title">Chọn mẫu kiểm tra từ Test Set</h2>'
+            '<div class="cl-step-head">'
+            '<div class="cl-step-kicker">BƯỚC 1 / 4 · CLIENT ENDPOINT</div>'
+            '<h2 class="cl-step-title">Chọn mẫu kiểm tra từ Test Set</h2>'
+            '<p class="cl-step-desc">Nạp chuỗi gọi hàm API từ một chương trình Win32 để chuẩn bị mã hóa.</p>'
+            '</div>'
         )
-        sample_dropdown = gr.Dropdown(
-            choices=SAMPLE_NAMES,
-            value=None,
-            label="Danh sách mẫu ngẫu nhiên",
-            info="Lấy ngẫu nhiên tối đa 30 mẫu độc lập từ tập kiểm thử EMBER2024."
-        )
+        with gr.Row():
+            sample_dropdown = gr.Dropdown(
+                choices=SAMPLE_NAMES,
+                value=None,
+                label="Danh sách 30 mẫu ngẫu nhiên",
+                scale=4
+            )
+            random_btn = gr.Button(
+                "Chọn ngẫu nhiên",
+                variant="secondary",
+                elem_classes="cl-btn-secondary",
+                scale=1
+            )
         sample_info = gr.HTML(_render_sample_meta())
+        step1_hint = gr.HTML("")
+        api_box = gr.Textbox(
+            label="Chuỗi hành vi API (API Function Sequence)",
+            lines=5,
+            interactive=False,
+            elem_classes="cl-code-box"
+        )
+        with gr.Row(elem_classes="cl-action-bar"):
+            step1_next_btn = gr.Button(
+                "Tiếp tục: Mã hóa AES-256-GCM →",
+                variant="primary",
+                elem_classes="cl-btn-primary"
+            )
 
     # ========================================================
-    # PIPELINE STEPPER
+    # STEP 2 — CLIENT ENCRYPTION
     # ========================================================
-    pipeline_status = gr.HTML(_render_pipeline_stepper(0, "Chưa chọn mẫu kiểm tra."))
+    with gr.Column(visible=False, elem_classes="cl-step-card") as step2_panel:
+        gr.HTML(
+            '<div class="cl-step-head">'
+            '<div class="cl-step-kicker">BƯỚC 2 / 4 · CLIENT ENCRYPTION</div>'
+            '<h2 class="cl-step-title">Mã hóa dữ liệu bằng AES-256-GCM</h2>'
+            '<p class="cl-step-desc">Chuỗi API được bảo vệ bí mật và tạo dấu vân tay SHA-256 trước khi truyền.</p>'
+            '</div>'
+        )
+        sender_status = gr.HTML(
+            _render_status_card("neutral", "Chờ mã hóa", "Chưa có bản mã", "")
+        )
+        with gr.Row():
+            nonce_box = gr.Textbox(label="Nonce (96-bit HEX)", interactive=False, elem_classes="cl-mono-input")
+            tag_box = gr.Textbox(label="Auth Tag (128-bit HEX)", interactive=False, elem_classes="cl-mono-input")
+        sha_box = gr.Textbox(label="SHA-256 dữ liệu gốc", interactive=False, elem_classes="cl-mono-input")
+        encrypted_box = gr.Textbox(
+            label="Ciphertext (HEX)",
+            lines=4,
+            interactive=False,
+            elem_classes="cl-code-box"
+        )
+        with gr.Row(elem_classes="cl-action-bar"):
+            step2_back_btn = gr.Button("← Quay lại Bước 1", variant="secondary", elem_classes="cl-btn-secondary")
+            step2_next_btn = gr.Button("Gửi qua mạng →", variant="primary", elem_classes="cl-btn-primary")
 
     # ========================================================
-    # TWO-COLUMN WORKSPACE (CLIENT -> SERVER)
+    # STEP 3 — NETWORK & TAMPER LAB
     # ========================================================
-    with gr.Row(equal_height=False):
-        # ====================================================
-        # CLIENT ENDPOINT
-        # ====================================================
-        with gr.Column(scale=1, elem_classes="cl-panel-client"):
-            gr.HTML(
-                '<div class="cl-panel-head">'
-                '<div class="cl-panel-kicker">CLIENT ENDPOINT</div>'
-                '<h2 class="cl-panel-title">Máy gửi dữ liệu</h2>'
-                '<p class="cl-panel-desc">Trích xuất chuỗi API và mã hóa trước khi đưa lên mạng.</p>'
-                '</div>'
+    with gr.Column(visible=False, elem_classes="cl-step-card") as step3_panel:
+        gr.HTML(
+            '<div class="cl-step-head">'
+            '<div class="cl-step-kicker">BƯỚC 3 / 4 · NETWORK CHANNEL &amp; TAMPER LAB</div>'
+            '<h2 class="cl-step-title">Gói tin trên đường truyền mạng</h2>'
+            '<p class="cl-step-desc">Gửi nguyên vẹn sang máy chủ hoặc giả lập tấn công sửa đổi bản mã để kiểm thử AES-GCM.</p>'
+            '</div>'
+        )
+        tamper_status = gr.HTML(
+            _render_status_card("info", "Gói tin nguyên vẹn", "Sẵn sàng gửi tới máy chủ", "")
+        )
+        network_box = gr.Textbox(
+            label="Payload truyền mạng (Nonce + Ciphertext + Auth Tag · HEX — có thể chỉnh sửa)",
+            lines=5,
+            interactive=True,
+            elem_classes="cl-code-box"
+        )
+        with gr.Row():
+            tamper_btn = gr.Button("Giả lập sửa 1 byte (Tamper)", variant="secondary", elem_classes="cl-btn-tamper")
+            restore_btn = gr.Button("Khôi phục bản gốc", variant="secondary", elem_classes="cl-btn-secondary")
+        with gr.Row(elem_classes="cl-action-bar"):
+            step3_back_btn = gr.Button("← Quay lại Bước 2", variant="secondary", elem_classes="cl-btn-secondary")
+            step3_next_btn = gr.Button(
+                "Giải mã & Phân tích SeMalBERT →",
+                variant="primary",
+                elem_classes="cl-btn-primary"
             )
-            gr.HTML('<div class="cl-step-heading"><span class="cl-step-tag">01</span><span>Chuỗi hành vi API</span></div>')
-            api_box = gr.Textbox(
-                label="API Function Sequence",
-                lines=7,
-                interactive=False,
-                elem_classes="cl-code-box"
-            )
-            api_count_output = gr.Textbox(
-                label="Tổng số lời gọi API",
+
+    # ========================================================
+    # STEP 4 — SERVER VERIFY & SEMALBERT VERDICT
+    # ========================================================
+    with gr.Column(visible=False, elem_classes="cl-step-card") as step4_panel:
+        gr.HTML(
+            '<div class="cl-step-head">'
+            '<div class="cl-step-kicker">BƯỚC 4 / 4 · ANALYSIS SERVER &amp; SEMALBERT</div>'
+            '<h2 class="cl-step-title">Kết quả xác thực &amp; phân loại mã độc</h2>'
+            '<p class="cl-step-desc">Máy chủ chỉ kích hoạt SeMalBERT khi gói tin vượt qua kiểm tra Auth Tag và SHA-256.</p>'
+            '</div>'
+        )
+        detection_result = gr.HTML(_render_verdict_card("idle"))
+        metrics_html = gr.HTML(_render_metrics_grid())
+        server_verify = gr.HTML(_render_verify_card("idle"))
+        with gr.Accordion("Xem chi tiết kỹ thuật (API khôi phục & SHA-256)", open=False):
+            recovered_sha_box = gr.Textbox(
+                label="SHA-256 sau giải mã",
                 interactive=False,
                 elem_classes="cl-mono-input"
             )
-            gr.HTML('<div class="cl-step-heading"><span class="cl-step-tag">02</span><span>Mã hóa AES-256-GCM</span></div>')
-            sender_status = gr.HTML(
-                _render_status_card(
-                    "neutral", "Chờ mã hóa", "Chưa tạo bản mã", "Nhấn Mã hóa & Gửi dữ liệu để thực hiện AES-256-GCM."
-                )
-            )
-            encrypted_box = gr.Textbox(
-                label="Ciphertext (HEX)",
-                lines=5,
-                interactive=False,
-                elem_classes="cl-code-box"
-            )
-            with gr.Row():
-                nonce_box = gr.Textbox(label="Nonce (96-bit HEX)", interactive=False, elem_classes="cl-mono-input")
-                tag_box = gr.Textbox(label="Auth Tag (128-bit HEX)", interactive=False, elem_classes="cl-mono-input")
-            sha_box = gr.Textbox(label="SHA-256 dữ liệu gốc", interactive=False, elem_classes="cl-mono-input")
-            send_button = gr.Button(
-                "Mã hóa & Gửi dữ liệu",
-                variant="primary",
-                size="lg",
-                elem_classes="cl-btn-primary"
-            )
-
-        # ====================================================
-        # ANALYSIS SERVER
-        # ====================================================
-        with gr.Column(scale=1, elem_classes="cl-panel-server"):
-            gr.HTML(
-                '<div class="cl-panel-head">'
-                '<div class="cl-panel-kicker">ANALYSIS SERVER</div>'
-                '<h2 class="cl-panel-title">Máy chủ tiếp nhận &amp; phân tích</h2>'
-                '<p class="cl-panel-desc">Kiểm chứng tính toàn vẹn và phân loại mã độc bằng SeMalBERT.</p>'
-                '</div>'
-            )
-            with gr.Column(elem_classes="cl-network-zone"):
-                gr.HTML(
-                    '<div class="cl-step-heading" style="margin-top:0;">'
-                    '<span class="cl-step-tag">03</span><span>Gói tin nhận từ mạng (Tamper Lab)</span>'
-                    '</div>'
-                )
-                network_box = gr.Textbox(
-                    label="Payload nhận tại máy chủ (Nonce + Ciphertext + Tag · HEX)",
-                    lines=6,
-                    interactive=True,
-                    elem_classes="cl-code-box"
-                )
-                gr.HTML(
-                    '<div class="cl-tamper-hint">'
-                    '<strong>Mô phỏng tấn công:</strong> Thử thay đổi bất kỳ ký tự HEX nào ở ô trên trước khi '
-                    'bấm giải mã để quan sát AES-256-GCM phát hiện và từ chối gói tin.'
-                    '</div>'
-                )
-                network_status = gr.HTML(
-                    _render_status_card("neutral", "Chưa truyền", "Kênh mạng đang trống", "Chưa có gói tin nào được gửi tới máy chủ.")
-                )
-                server_receive_status = gr.HTML(
-                    _render_status_card("neutral", "Chờ nhận", "Máy chủ chưa nhận dữ liệu", "Gói tin sau khi gửi sẽ xuất hiện tại ô Payload.")
-                )
-
-            gr.HTML('<div class="cl-step-heading"><span class="cl-step-tag">04</span><span>Giải mã &amp; Xác thực mật mã</span></div>')
-            server_decrypt_button = gr.Button(
-                "Giải mã & Phân tích",
-                variant="primary",
-                size="lg",
-                elem_classes="cl-btn-primary"
-            )
-            server_decrypt_status = gr.HTML(
-                _render_status_card("neutral", "Chờ giải mã", "Máy chủ chưa giải mã", "Thực hiện bước gửi dữ liệu trước khi giải mã.")
-            )
             decrypted_box = gr.Textbox(
-                label="Chuỗi API khôi phục",
+                label="Chuỗi API đã khôi phục",
                 lines=5,
                 interactive=False,
                 elem_classes="cl-code-box"
             )
-
-            gr.HTML('<div class="cl-step-heading"><span class="cl-step-tag">05</span><span>Kiểm tra toàn vẹn SHA-256</span></div>')
-            server_verify = gr.HTML(_render_verify_card("idle"))
-            recovered_sha_box = gr.Textbox(label="SHA-256 sau giải mã", interactive=False, elem_classes="cl-mono-input")
-
-            gr.HTML('<div class="cl-step-heading"><span class="cl-step-tag">06</span><span>Phân loại bằng SeMalBERT</span></div>')
-            detection_result = gr.HTML(_render_verdict_card("idle"))
-            with gr.Row():
-                benign_output = gr.Textbox(label="Xác suất Benign", interactive=False, elem_classes="cl-metric-input")
-                malware_output = gr.Textbox(label="Xác suất Malware", interactive=False, elem_classes="cl-metric-input")
-                confidence_output = gr.Textbox(label="Độ tin cậy", interactive=False, elem_classes="cl-metric-input")
+        with gr.Row(elem_classes="cl-action-bar"):
+            step4_back_btn = gr.Button(
+                "← Thử sửa gói tin (Bước 3)",
+                variant="secondary",
+                elem_classes="cl-btn-secondary"
+            )
+            reset_btn = gr.Button(
+                "Kiểm thử mẫu mới (Bước 1)",
+                variant="primary",
+                elem_classes="cl-btn-primary"
+            )
 
     # ========================================================
-    # DARK FOOTER
+    # COMPACT DARK FOOTER
     # ========================================================
     gr.HTML("""
         <footer class="cl-footer">
@@ -3624,81 +3554,96 @@ with gr.Blocks(**_blocks_kwargs) as app:
     """)
 
     # ========================================================
-    # EVENT 1 — SELECT
+    # WIZARD EVENTS
     # ========================================================
+    _all_panels = [step1_panel, step2_panel, step3_panel, step4_panel]
+
     sample_dropdown.change(
-        fn=select_demo_sample,
+        fn=on_select_sample,
+        inputs=[sample_dropdown],
+        outputs=[sample_info, api_box, step1_hint, progress_bar]
+    )
+
+    random_btn.click(
+        fn=on_pick_random_sample,
+        inputs=[sample_dropdown],
+        outputs=[sample_dropdown, sample_info, api_box, step1_hint, progress_bar]
+    )
+
+    step1_next_btn.click(
+        fn=on_encrypt_and_next,
         inputs=[sample_dropdown],
         outputs=[
-            sample_info,
-            api_box,
-            api_count_output,
-            pipeline_status,
+            progress_bar,
+            *_all_panels,
+            step1_hint,
             sender_status,
             encrypted_box,
             nonce_box,
             tag_box,
             sha_box,
             network_box,
-            network_status,
-            server_receive_status,
-            decrypted_box,
-            server_decrypt_status,
-            server_verify,
-            recovered_sha_box,
-            detection_result,
-            benign_output,
-            malware_output,
-            confidence_output
+            original_payload_state,
+            tamper_status
         ]
     )
 
-    # ========================================================
-    # EVENT 2 — SEND
-    # ========================================================
-    send_button.click(
-        fn=send_data,
-        inputs=[sample_dropdown],
-        outputs=[
-            sample_info,
-            api_box,
-            api_count_output,
-            pipeline_status,
-            sender_status,
-            encrypted_box,
-            nonce_box,
-            tag_box,
-            sha_box,
-            network_box,
-            network_status,
-            server_receive_status,
-            decrypted_box,
-            server_decrypt_status,
-            server_verify,
-            recovered_sha_box,
-            detection_result,
-            benign_output,
-            malware_output,
-            confidence_output
-        ]
+    step2_back_btn.click(fn=on_go_step1, inputs=[], outputs=[progress_bar, *_all_panels])
+    step2_next_btn.click(fn=on_go_step3, inputs=[], outputs=[progress_bar, *_all_panels])
+
+    tamper_btn.click(
+        fn=on_tamper_payload,
+        inputs=[network_box],
+        outputs=[network_box, tamper_status]
     )
 
-    # ========================================================
-    # EVENT 3 — SERVER DECRYPT
-    # ========================================================
-    server_decrypt_button.click(
+    restore_btn.click(
+        fn=on_restore_payload,
+        inputs=[original_payload_state],
+        outputs=[network_box, tamper_status]
+    )
+
+    step3_back_btn.click(fn=on_go_step2, inputs=[], outputs=[progress_bar, *_all_panels])
+
+    step3_next_btn.click(
         fn=server_decrypt_and_analyze,
         inputs=[network_box, sha_box],
         outputs=[
-            server_decrypt_status,
-            decrypted_box,
-            server_verify,
-            recovered_sha_box,
+            progress_bar,
+            *_all_panels,
             detection_result,
-            benign_output,
-            malware_output,
-            confidence_output,
-            pipeline_status
+            metrics_html,
+            server_verify,
+            decrypted_box,
+            recovered_sha_box
+        ]
+    )
+
+    step4_back_btn.click(fn=on_go_step3, inputs=[], outputs=[progress_bar, *_all_panels])
+
+    reset_btn.click(
+        fn=on_reset_wizard,
+        inputs=[],
+        outputs=[
+            progress_bar,
+            *_all_panels,
+            sample_dropdown,
+            sample_info,
+            step1_hint,
+            api_box,
+            encrypted_box,
+            nonce_box,
+            tag_box,
+            sha_box,
+            network_box,
+            original_payload_state,
+            sender_status,
+            tamper_status,
+            detection_result,
+            metrics_html,
+            server_verify,
+            decrypted_box,
+            recovered_sha_box
         ]
     )
 
